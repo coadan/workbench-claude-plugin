@@ -1,0 +1,8 @@
+{
+  "mode": "local",
+  "hooks": {
+    "check": [
+      { "name": "test", "command": ["node", "--test", "tests/"] }
+    ]
+  }
+}

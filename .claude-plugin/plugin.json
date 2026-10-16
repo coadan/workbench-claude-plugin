@@ -1,0 +1,8 @@
+{
+  "name": "workbench",
+  "version": "0.1.0",
+  "description": "Scoped tasks in their own git worktree with a plan, registered checks, a review bound to the exact tree, and local, direct-push or pull-request delivery.",
+  "author": { "name": "coadan", "url": "https://github.com/coadan" },
+  "license": "MIT",
+  "keywords": ["git", "worktree", "workflow", "review", "delivery"]
+}

@@ -1,0 +1,7 @@
+{
+  "name": "workbench-local",
+  "owner": { "name": "coadan" },
+  "plugins": [
+    { "name": "workbench", "source": "./", "description": "Scoped worktree tasks with checks, review receipts and policy-based delivery." }
+  ]
+}

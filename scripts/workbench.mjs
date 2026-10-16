@@ -1,0 +1,680 @@
+#!/usr/bin/env node
+// Workbench for Claude Code: scoped tasks on Claude Code's own worktrees
+// (<repo>/.claude/worktrees/<name>), a plan, registered checks, a review bound
+// to the exact tree, and delivery by policy (local merge, direct push, or a
+// pushed branch for a pull request). One task name is one branch in every repo.
+//
+// Usage: node workbench.mjs <command> [args]   (--repo <path> repeats a command in a sibling repo)
+//   inspect                         show the resolved configuration
+//   sync                            fetch the base (non-local modes) and report drift
+//   status                          list tasks and their state
+//   start <name> --objective <text> --scope <path> [--scope <path>...] [--base <ref>]
+//   adopt [name] [--objective <text>] [--scope <path>...]   make the current worktree task <name>
+//   check [name]                    run registered checks, write the receipt
+//   land [name] --message <text>    commit, verify receipt + review, deliver by mode
+//   land [name] --merged <sha>      after a PR merged: confirm and clean up
+//   abandon <name>                  remove a task's clean worktree, keep its evidence
+//   context                         short context for hooks (silent when unconfigured)
+//
+// Configuration: .workbench.json at the repository root (shared), or
+// .git/workbench.json (this clone only; never committed). The repository file wins.
+
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
+class WorkbenchError extends Error {}
+const fail = (msg) => {
+  throw new WorkbenchError(msg);
+};
+
+// ---------------------------------------------------------------- git helpers
+
+function git(cwd, ...args) {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function tryGit(cwd, ...args) {
+  const r = spawnSync("git", args, { cwd, encoding: "utf8" });
+  return { ok: r.status === 0, out: (r.stdout || "").trim(), err: (r.stderr || "").trim() };
+}
+
+// The primary checkout: the worktree that owns the common .git directory.
+function primaryRoot(cwd) {
+  const common = tryGit(cwd, "rev-parse", "--path-format=absolute", "--git-common-dir");
+  if (!common.ok) return null;
+  return path.dirname(common.out);
+}
+
+// A content hash of the working tree including uncommitted and untracked
+// files, computed in a scratch index so the real index is untouched.
+function treeOf(cwd) {
+  const idx = path.join(os.tmpdir(), `wb-index-${process.pid}-${Date.now()}`);
+  const env = { ...process.env, GIT_INDEX_FILE: idx };
+  try {
+    const head = tryGit(cwd, "rev-parse", "--verify", "HEAD");
+    if (head.ok) execFileSync("git", ["read-tree", "HEAD"], { cwd, env });
+    execFileSync("git", ["add", "-A"], { cwd, env });
+    return execFileSync("git", ["write-tree"], { cwd, env, encoding: "utf8" }).trim();
+  } finally {
+    fs.rmSync(idx, { force: true });
+  }
+}
+
+// ---------------------------------------------------------------- configuration
+
+function loadConfig(root) {
+  const candidates = [path.join(root, ".workbench.json"), path.join(root, ".git", "workbench.json")];
+  for (const file of candidates) {
+    if (fs.existsSync(file)) {
+      const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+      if (!["local", "direct", "pr"].includes(raw.mode)) fail(`${file}: mode must be local, direct or pr`);
+      return {
+        file,
+        mode: raw.mode,
+        branch: raw.branch || "main",
+        remote: raw.remote || "origin",
+        branchPrefix: raw.branchPrefix ?? "wb/",
+        integrate: raw.integrate || "merge", // merge | rebase: how a moved base is brought in
+        prepare: raw.hooks?.prepare || [],
+        check: raw.hooks?.check || [],
+      };
+    }
+  }
+  return null;
+}
+
+function ctxAt(root, cfg) {
+  const home = path.join(root, ".workbench");
+  return { root, cfg, home, tasks: path.join(home, "tasks") };
+}
+
+function ctxFor(cwd) {
+  const root = primaryRoot(cwd);
+  if (!root) fail("not inside a git repository");
+  const cfg = loadConfig(root);
+  if (!cfg) fail("no .workbench.json or .git/workbench.json; run inspect for the contract");
+  return ctxAt(root, cfg);
+}
+
+// Where Claude Code puts a session's worktree; the app trusts paths under it.
+function worktreePath(ctx, name) {
+  return path.join(ctx.root, ".claude", "worktrees", name);
+}
+
+function excludeWorkbench(ctx) {
+  const file = path.join(ctx.root, ".git", "info", "exclude");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  let text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "";
+  for (const entry of [".workbench/", ".claude/worktrees/"]) {
+    if (text.split("\n").includes(entry)) continue;
+    const add = (text.endsWith("\n") || !text ? "" : "\n") + entry + "\n";
+    fs.appendFileSync(file, add);
+    text += add;
+  }
+}
+
+// ---------------------------------------------------------------- lock
+
+function withLock(ctx, fn) {
+  fs.mkdirSync(ctx.home, { recursive: true });
+  const file = path.join(ctx.home, "operation.lock");
+  if (fs.existsSync(file) && Date.now() - fs.statSync(file).mtimeMs > 10 * 60 * 1000) fs.rmSync(file);
+  let fd;
+  try {
+    fd = fs.openSync(file, "wx");
+  } catch {
+    fail(`another workbench operation holds ${file}; retry, or remove it if stale`);
+  }
+  try {
+    fs.writeSync(fd, String(process.pid));
+    return fn();
+  } finally {
+    fs.closeSync(fd);
+    fs.rmSync(file, { force: true });
+  }
+}
+
+// ---------------------------------------------------------------- tasks
+
+const NAME = /^[a-z0-9][a-z0-9-]{0,62}$/;
+
+function taskDir(ctx, name) {
+  return path.join(ctx.tasks, name);
+}
+
+function readTask(ctx, name) {
+  const file = path.join(taskDir(ctx, name), "task.json");
+  if (!fs.existsSync(file)) fail(`no task ${name}`);
+  return JSON.parse(fs.readFileSync(file, "utf8"));
+}
+
+function writeTask(ctx, task) {
+  fs.writeFileSync(path.join(taskDir(ctx, task.name), "task.json"), JSON.stringify(task, null, 2) + "\n");
+}
+
+function taskNames(ctx) {
+  if (!fs.existsSync(ctx.tasks)) return [];
+  return fs.readdirSync(ctx.tasks).filter((n) => fs.existsSync(path.join(ctx.tasks, n, "task.json")));
+}
+
+const real = (p) => (fs.existsSync(p) ? fs.realpathSync(p) : path.resolve(p));
+
+// The task whose worktree contains cwd: a Claude Code worktree or a legacy
+// .workbench/tasks/<name>/repo one.
+function taskAt(ctx, cwd) {
+  const top = tryGit(cwd, "rev-parse", "--show-toplevel");
+  if (!top.ok) return null;
+  const here = real(top.out);
+  for (const n of taskNames(ctx)) {
+    const t = readTask(ctx, n);
+    if (real(t.path) === here) return t;
+  }
+  return null;
+}
+
+// Resolve the task from an explicit name or the current directory.
+function resolveTask(ctx, name, cwd) {
+  if (name) return readTask(ctx, name);
+  const t = taskAt(ctx, cwd);
+  if (t) return t;
+  fail("name a task, or run inside its worktree (adopt makes the current worktree a task)");
+}
+
+function baseRef(ctx) {
+  return ctx.cfg.mode === "local" ? ctx.cfg.branch : `${ctx.cfg.remote}/${ctx.cfg.branch}`;
+}
+
+function fetchBase(ctx) {
+  if (ctx.cfg.mode === "local") return;
+  const r = tryGit(ctx.root, "fetch", "--quiet", ctx.cfg.remote, ctx.cfg.branch);
+  if (!r.ok) fail(`fetch ${ctx.cfg.remote} ${ctx.cfg.branch} failed: ${r.err}`);
+}
+
+function runHooks(hooks, cwd, logFile) {
+  const results = [];
+  for (const h of hooks) {
+    if (!Array.isArray(h.command) || h.command.length === 0) fail(`hook ${h.name}: command must be a non-empty array`);
+    const t0 = Date.now();
+    const r = spawnSync(h.command[0], h.command.slice(1), { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    const out = `$ ${h.command.join(" ")}\n${r.stdout || ""}${r.stderr || ""}${r.error ? String(r.error) + "\n" : ""}`;
+    if (logFile) fs.appendFileSync(logFile, `\n===== ${h.name} (exit ${r.status}) =====\n${out}`);
+    results.push({ name: h.name, ok: r.status === 0, exit: r.status, ms: Date.now() - t0 });
+  }
+  return results;
+}
+
+function planTemplate(task) {
+  return `# ${task.name}
+
+## Objective
+
+${task.objective}
+
+## Scope
+
+${task.scope.map((s) => `- \`${s}\``).join("\n")}
+
+## Steps
+
+- [ ]
+
+## Acceptance
+
+- [ ]
+`;
+}
+
+function reviewTemplate(receipt) {
+  return `# Review
+
+Tree: ${receipt.tree}
+Base: ${receipt.base}
+Result: pending
+
+## Findings
+
+## Resolutions
+
+## Limitations
+`;
+}
+
+function parseReview(file) {
+  if (!fs.existsSync(file)) return {};
+  const text = fs.readFileSync(file, "utf8");
+  const field = (k) => (text.match(new RegExp(`^${k}:\\s*(\\S+)`, "m")) || [])[1];
+  return { tree: field("Tree"), base: field("Base"), result: field("Result") };
+}
+
+function outOfScope(task, cwd) {
+  const changed = new Set();
+  const base = task.baseSha;
+  for (const line of tryGit(cwd, "diff", "--name-only", base).out.split("\n")) if (line) changed.add(line);
+  for (const line of tryGit(cwd, "ls-files", "--others", "--exclude-standard").out.split("\n")) if (line) changed.add(line);
+  const inScope = (f) => task.scope.some((s) => s === "." || f === s || f.startsWith(s.replace(/\/?$/, "/")));
+  return [...changed].filter((f) => !inScope(f));
+}
+
+// ---------------------------------------------------------------- commands
+
+function cmdInspect(cwd) {
+  const root = primaryRoot(cwd);
+  if (!root) fail("not inside a git repository");
+  const cfg = loadConfig(root);
+  return { root, configured: !!cfg, config: cfg };
+}
+
+function cmdSync(ctx) {
+  fetchBase(ctx);
+  const ref = baseRef(ctx);
+  const head = git(ctx.root, "rev-parse", "HEAD");
+  const base = git(ctx.root, "rev-parse", ref);
+  const counts = tryGit(ctx.root, "rev-list", "--left-right", "--count", `HEAD...${ref}`).out.split(/\s+/);
+  const recent = git(ctx.root, "log", "--oneline", "-8", ref);
+  return { base: ref, baseSha: base, primaryHead: head, ahead: Number(counts[0] || 0), behind: Number(counts[1] || 0), recent };
+}
+
+function cmdStatus(ctx) {
+  return taskNames(ctx).map((n) => {
+      const t = readTask(ctx, n);
+      const live = fs.existsSync(t.path);
+      const dirty = live ? tryGit(t.path, "status", "--porcelain").out.split("\n").filter(Boolean).length : 0;
+      const receipt = path.join(taskDir(ctx, n), "receipt.json");
+      let verified = false;
+      if (live && fs.existsSync(receipt)) {
+        const r = JSON.parse(fs.readFileSync(receipt, "utf8"));
+        verified = r.passed && r.tree === treeOf(t.path);
+      }
+      // Claude Code removes a session's worktree on its own; the record then stays open.
+      const worktreeGone = !live && !CLOSED.includes(t.state);
+      return { name: n, state: t.state, branch: t.branch, path: live ? t.path : null, worktreeGone, changedFiles: dirty, verified, pushed: t.pushed || null, objective: t.objective };
+    });
+}
+
+const PLACEHOLDER = (name) => `Agent task ${name}, started from Claude Code. Write the objective, steps and acceptance in plan.md before editing.`;
+
+function checkName(name) {
+  if (!NAME.test(name || "")) fail("task name: lowercase letters, digits and dashes, starting with a letter or digit");
+}
+
+// Write the task record and plan for a worktree that exists, then run the prepare hooks.
+function register(ctx, task) {
+  const dir = taskDir(ctx, task.name);
+  fs.mkdirSync(dir, { recursive: true });
+  writeTask(ctx, task);
+  fs.writeFileSync(path.join(dir, "plan.md"), planTemplate(task));
+  const prep = runHooks(ctx.cfg.prepare, task.path, path.join(dir, "prepare.log"));
+  if (prep.some((r) => !r.ok)) {
+    task.state = "prepare-failed";
+    writeTask(ctx, task);
+    return { task, prepare: prep, note: "a prepare hook failed; the worktree is kept for diagnosis (see prepare.log)" };
+  }
+  return { task, prepare: prep, plan: path.join(dir, "plan.md") };
+}
+
+function cmdStart(ctx, name, flags) {
+  checkName(name);
+  if (!flags.objective) fail("--objective is required");
+  if (!flags.scope.length) fail("at least one --scope is required");
+  return withLock(ctx, () => {
+    excludeWorkbench(ctx);
+    if (fs.existsSync(taskDir(ctx, name))) fail(`task ${name} already exists`);
+    if (!flags.base) fetchBase(ctx); // an explicit --base is used as is, offline
+    const ref = flags.base || baseRef(ctx);
+    const baseSha = git(ctx.root, "rev-parse", ref);
+    const branch = `${ctx.cfg.branchPrefix}${name}`;
+    if (tryGit(ctx.root, "rev-parse", "--verify", `refs/heads/${branch}`).ok) fail(`branch ${branch} already exists`);
+    const wt = worktreePath(ctx, name);
+    if (fs.existsSync(wt)) fail(`${wt} already exists; run adopt inside it`);
+    git(ctx.root, "worktree", "add", "-b", branch, wt, baseSha);
+    copyWorktreeInclude(ctx.root, wt);
+    return register(ctx, { name, objective: flags.objective, scope: flags.scope, branch, path: wt, base: ref, baseSha, mode: ctx.cfg.mode, state: "active", created: new Date().toISOString() });
+  });
+}
+
+// Make the worktree Claude Code put this session in task <name>: register it (the app
+// names it claude/<random>), or rename a task an earlier version's WorktreeCreate hook
+// made under that random name. The branch becomes <branchPrefix><name> while it is
+// unpushed, so one task name is one branch name in every repository.
+function cmdAdopt(ctx, name, flags, cwd) {
+  const top = tryGit(cwd, "rev-parse", "--show-toplevel");
+  if (!top.ok) fail("adopt runs inside a git worktree");
+  const wt = real(top.out);
+  if (wt === real(ctx.root)) fail("adopt runs inside a linked worktree, never the primary checkout");
+  return withLock(ctx, () => {
+    excludeWorkbench(ctx);
+    const task = taskAt(ctx, wt);
+    const before = task && { ...task };
+    name = name || task?.name || taskName(path.basename(wt));
+    checkName(name);
+    if (task && task.name !== name) {
+      if (fs.existsSync(taskDir(ctx, name))) fail(`task ${name} already exists`);
+      fs.renameSync(taskDir(ctx, task.name), taskDir(ctx, name));
+      if (task.objective === PLACEHOLDER(task.name)) task.objective = PLACEHOLDER(name);
+      task.name = name;
+    } else if (!task && fs.existsSync(taskDir(ctx, name))) fail(`task ${name} already exists for another worktree`);
+    const want = `${ctx.cfg.branchPrefix}${name}`;
+    const current = tryGit(wt, "branch", "--show-current").out;
+    if (!current) fail(`${wt} has a detached HEAD; check out a branch first`);
+    if (current !== want) {
+      // A branch cut from the base tracks it; only an upstream of its own means it was pushed.
+      const up = tryGit(wt, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}");
+      if (up.ok && up.out !== `${ctx.cfg.remote}/${ctx.cfg.branch}`) fail(`branch ${current} is pushed; it keeps its name (start a new task to get ${want})`);
+      if (tryGit(ctx.root, "rev-parse", "--verify", `refs/heads/${want}`).ok) fail(`branch ${want} already exists`);
+      git(wt, "branch", "-m", current, want);
+    }
+    if (task) {
+      if (flags.objective) task.objective = flags.objective;
+      if (flags.scope.length) task.scope = flags.scope;
+      task.branch = want;
+      writeTask(ctx, task);
+      // Rewrite the plan only while it is still the untouched template.
+      const plan = path.join(taskDir(ctx, name), "plan.md");
+      if (!fs.existsSync(plan) || fs.readFileSync(plan, "utf8") === planTemplate(before)) fs.writeFileSync(plan, planTemplate(task));
+      return { task, plan, renamedFrom: current !== want ? current : undefined };
+    }
+    fetchBase(ctx);
+    const ref = baseRef(ctx);
+    const baseSha = git(wt, "merge-base", "HEAD", ref);
+    const res = register(ctx, { name, objective: flags.objective || PLACEHOLDER(name), scope: flags.scope.length ? flags.scope : ["."], branch: want, path: wt, base: ref, baseSha, mode: ctx.cfg.mode, state: "active", created: new Date().toISOString(), adopted: true });
+    return { ...res, renamedFrom: current !== want ? current : undefined };
+  });
+}
+
+function cmdCheck(ctx, task) {
+  if (!fs.existsSync(task.path)) fail(`task ${task.name} has no worktree`);
+  if (!ctx.cfg.check.length) fail("no hooks.check registered");
+  const dir = taskDir(ctx, task.name);
+  const log = path.join(dir, "check.log");
+  fs.writeFileSync(log, `check ${new Date().toISOString()}\n`);
+  const before = treeOf(task.path);
+  const results = runHooks(ctx.cfg.check, task.path, log);
+  const after = treeOf(task.path);
+  const scope = outOfScope(task, task.path);
+  const receipt = {
+    tree: after,
+    base: task.baseSha,
+    checks: results,
+    outOfScope: scope,
+    changedByChecks: before !== after,
+    passed: results.every((r) => r.ok) && before === after,
+    at: new Date().toISOString(),
+  };
+  fs.writeFileSync(path.join(dir, "receipt.json"), JSON.stringify(receipt, null, 2) + "\n");
+  const review = path.join(dir, "review.md");
+  const prior = parseReview(review);
+  if (!fs.existsSync(review) || prior.tree !== receipt.tree) fs.writeFileSync(review, reviewTemplate(receipt));
+  task.state = receipt.passed ? "checked" : "check-failed";
+  writeTask(ctx, task);
+  return { receipt, log, review, note: receipt.changedByChecks ? "a check changed the tree; verification is void, re-run check" : undefined };
+}
+
+// Verify the receipt and the review are bound to the current tree and base.
+function gate(ctx, task) {
+  const dir = taskDir(ctx, task.name);
+  const rf = path.join(dir, "receipt.json");
+  if (!fs.existsSync(rf)) fail("no receipt; run check");
+  const receipt = JSON.parse(fs.readFileSync(rf, "utf8"));
+  const tree = treeOf(task.path);
+  if (!receipt.passed) fail("the last check did not pass; see check.log");
+  if (receipt.tree !== tree) fail("the tree changed since the last check; run check again");
+  if (receipt.base !== task.baseSha) fail("the base changed since the last check; run check again");
+  const review = parseReview(path.join(dir, "review.md"));
+  if (review.tree !== tree || review.base !== task.baseSha) fail("review.md is not bound to the checked Tree and Base");
+  if (review.result !== "pass") fail("review.md does not record Result: pass");
+  return receipt;
+}
+
+// Bring a moved base into the task branch. Returns true when it moved.
+function integrateBase(ctx, task) {
+  fetchBase(ctx);
+  const tip = git(ctx.root, "rev-parse", task.base);
+  if (tip === task.baseSha || tryGit(task.path, "merge-base", "--is-ancestor", tip, "HEAD").ok) return false;
+  const how = ctx.cfg.integrate === "rebase" ? ["rebase", tip] : ["merge", "--no-edit", tip];
+  const r = tryGit(task.path, ...how);
+  if (!r.ok) fail(`integrating ${task.base} failed; resolve in ${task.path} and re-run: ${r.err || r.out}`);
+  task.baseSha = tip;
+  writeTask(ctx, task);
+  return true;
+}
+
+function cmdLand(ctx, task, flags) {
+  return withLock(ctx, () => {
+    if (flags.merged) return closeAfterMerge(ctx, task, flags.merged);
+    if (!flags.message) fail("--message is required");
+    gate(ctx, task);
+    if (tryGit(task.path, "status", "--porcelain").out) {
+      git(task.path, "add", "-A");
+      const c = tryGit(task.path, "commit", "-m", flags.message);
+      if (!c.ok) fail(`commit failed (hooks are never bypassed): ${c.err || c.out}`);
+    }
+    if (integrateBase(ctx, task)) {
+      task.state = "base-moved";
+      writeTask(ctx, task);
+      return { state: task.state, note: `${task.base} moved and was integrated; run check and review again, then land` };
+    }
+    const head = git(task.path, "rev-parse", "HEAD");
+    if (ctx.cfg.mode === "local") {
+      const r = tryGit(ctx.root, "merge", "--ff-only", head);
+      if (!r.ok) fail(`fast-forward of ${ctx.cfg.branch} in the primary checkout failed: ${r.err}`);
+      return finish(ctx, task, head);
+    }
+    if (ctx.cfg.mode === "direct") {
+      const r = tryGit(task.path, "push", ctx.cfg.remote, `${head}:refs/heads/${ctx.cfg.branch}`);
+      if (!r.ok) fail(`push failed: ${r.err}`);
+      fetchBase(ctx);
+      return finish(ctx, task, head);
+    }
+    const r = tryGit(task.path, "push", "-u", ctx.cfg.remote, task.branch);
+    if (!r.ok) fail(`push of ${task.branch} failed: ${r.err}`);
+    task.state = "pushed";
+    task.pushed = head;
+    writeTask(ctx, task);
+    return {
+      state: task.state,
+      branch: task.branch,
+      head,
+      note: "open the PR with the forge CLI from the session that owns this worktree; the app binds it and tracks review comments and CI from there. Merging needs the repository's own approval",
+    };
+  });
+}
+
+function closeAfterMerge(ctx, task, sha) {
+  fetchBase(ctx);
+  if (!tryGit(ctx.root, "merge-base", "--is-ancestor", sha, task.base).ok) fail(`${sha} is not on ${task.base}`);
+  // The PR's last state is the remote branch: review and CI fixes may have been pushed after land.
+  const remoteTip = ctx.cfg.mode === "pr" && tryGit(ctx.root, "fetch", "--quiet", ctx.cfg.remote, task.branch).ok;
+  const tip = remoteTip ? git(ctx.root, "rev-parse", "FETCH_HEAD") : task.pushed || git(task.path, "rev-parse", "HEAD");
+  const merged = tryGit(ctx.root, "merge-base", "--is-ancestor", tip, sha).ok;
+  if (!merged) {
+    // Squash or rebase merge: compare the patch, not the commits.
+    const from = tryGit(ctx.root, "merge-base", tip, `${sha}^`).out || task.baseSha;
+    const ours = tryGit(ctx.root, "diff", from, tip).out;
+    const theirs = tryGit(ctx.root, "diff", `${sha}^`, sha).out;
+    if (ours !== theirs) fail("the merged commit's patch differs from the pushed branch; investigate before closing");
+  }
+  return finish(ctx, task, sha);
+}
+
+function finish(ctx, task, sha) {
+  if (fs.existsSync(task.path)) {
+    if (tryGit(task.path, "status", "--porcelain").out) fail("the worktree has uncommitted changes; nothing is removed");
+    git(ctx.root, "worktree", "remove", task.path);
+  } else tryGit(ctx.root, "worktree", "prune"); // Claude Code removed it already
+  task.state = "landed";
+  task.landed = sha;
+  writeTask(ctx, task);
+  return { state: task.state, landed: sha, kept: taskDir(ctx, task.name), note: `branch ${task.branch} kept for recovery` };
+}
+
+function cmdAbandon(ctx, task) {
+  return withLock(ctx, () => {
+    if (fs.existsSync(task.path)) {
+      if (tryGit(task.path, "status", "--porcelain").out) fail("the worktree has uncommitted changes; commit, stash or remove them first");
+      git(ctx.root, "worktree", "remove", task.path);
+    }
+    task.state = "abandoned";
+    writeTask(ctx, task);
+    return { state: task.state, kept: taskDir(ctx, task.name), branch: task.branch };
+  });
+}
+
+function cmdContext(cwd) {
+  const root = primaryRoot(cwd);
+  if (!root) return "";
+  const cfg = loadConfig(root);
+  if (!cfg) return "";
+  const ctx = ctxAt(root, cfg);
+  const ref = baseRef(ctx);
+  const base = tryGit(root, "rev-parse", "--short", ref).out || "?";
+  const lines = [`Workbench (${cfg.mode} mode, base ${ref} @ ${base}). Start scoped work with the workbench skill; never edit the primary checkout for a task.`];
+  let tasks = [];
+  try {
+    tasks = cmdStatus(ctx).filter((t) => !CLOSED.includes(t.state));
+  } catch {}
+  for (const t of tasks.slice(0, 8)) lines.push(`- ${t.name} [${t.state}${t.verified ? ", verified" : ""}${t.worktreeGone ? ", worktree gone" : `, ${t.changedFiles} changed`}] ${t.path || ""}`);
+  let current = null;
+  try {
+    current = taskAt(ctx, cwd);
+  } catch {}
+  const top = tryGit(cwd, "rev-parse", "--show-toplevel");
+  if (!current && top.ok && real(top.out) !== real(root)) {
+    const branch = tryGit(cwd, "branch", "--show-current").out || "detached";
+    lines.push("", `This worktree (${top.out}, branch ${branch}) is not a Workbench task yet. Before editing, and always before the first push, run adopt <name> --objective <text> --scope <path>: <name> is the feature's name, and the branch becomes ${cfg.branchPrefix}<name> to match the other repositories.`);
+  }
+  if (current) {
+    const t = current;
+    const dir = taskDir(ctx, t.name);
+    const plan = fs.existsSync(path.join(dir, "plan.md")) ? fs.readFileSync(path.join(dir, "plan.md"), "utf8").trim() : "";
+    const receipt = fs.existsSync(path.join(dir, "receipt.json")) ? JSON.parse(fs.readFileSync(path.join(dir, "receipt.json"), "utf8")) : null;
+    lines.push(
+      "",
+      `You are working in Workbench task "${t.name}" (state ${t.state}, branch ${t.branch}, base ${t.base} @ ${String(t.baseSha).slice(0, 7)}).`,
+      `Worktree: ${t.path}. Plan: ${path.join(dir, "plan.md")}. Review: ${path.join(dir, "review.md")}.`,
+      receipt ? `Last check: ${receipt.passed ? "passed" : "failed"} (${receipt.checks.map((c) => `${c.name} ${c.ok ? "ok" : "FAIL"}`).join(", ")}).` : "No check has run yet.",
+      "Work only in this worktree and within the plan's scope. Before finishing: run the workbench check, review the full diff into review.md (Result: pass only when acceptance is proved), and land only when the user or repository policy authorises it.",
+    );
+    if (t.objective === PLACEHOLDER(t.name)) lines.push("The objective is still the placeholder: run adopt <name> --objective <text> --scope <path> to name the task (its branch follows) and record the request.");
+    if (plan) lines.push("", "plan.md:", plan.length > 1500 ? plan.slice(0, 1500) + "\n…" : plan);
+  }
+  return lines.join("\n");
+}
+
+const CLOSED = ["landed", "abandoned", "closed"];
+
+
+// ---------------------------------------------------------------- worktree helpers
+
+// Slug a Claude Code worktree name into a task name.
+function taskName(raw) {
+  const n = String(raw || "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63);
+  if (!NAME.test(n)) fail(`cannot make a task name from ${JSON.stringify(raw)}`);
+  return n;
+}
+
+// Copy gitignored files listed in .worktreeinclude, as Claude Code's default does.
+function copyWorktreeInclude(root, wt) {
+  const inc = path.join(root, ".worktreeinclude");
+  if (!fs.existsSync(inc)) return 0;
+  const files = tryGit(root, "ls-files", "--others", "--ignored", `--exclude-from=${inc}`).out.split("\n").filter(Boolean);
+  for (const f of files) {
+    const to = path.join(wt, f);
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    fs.copyFileSync(path.join(root, f), to);
+  }
+  return files.length;
+}
+
+// ---------------------------------------------------------------- CLI
+
+function parse(argv) {
+  const flags = { scope: [], repo: [] };
+  const pos = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith("--")) {
+      const k = a.slice(2);
+      const v = argv[i + 1];
+      if (v === undefined || v.startsWith("--")) fail(`${a} needs a value`);
+      if (k === "scope" || k === "repo") flags[k].push(v);
+      else flags[k] = v;
+      i++;
+    } else pos.push(a);
+  }
+  return { cmd: pos[0], args: pos.slice(1), flags };
+}
+
+// One task name across repositories: run the command here, then in each --repo
+// sibling, keyed by repository root. A sibling's own policy applies there.
+function acrossRepos(cwd, repos, fn) {
+  if (!repos.length) return fn(cwd, true);
+  const out = {};
+  for (const [i, dir] of [cwd, ...repos].entries()) {
+    const root = primaryRoot(path.resolve(cwd, dir));
+    if (!root) fail(`${dir} is not inside a git repository`);
+    out[root] = fn(i === 0 ? cwd : root, i === 0);
+  }
+  return out;
+}
+
+export function run(argv, cwd = process.cwd()) {
+  const { cmd, args, flags } = parse(argv);
+  // Siblings know the task by name only; a name resolved from cwd carries over.
+  const named = () => args[0] || (flags.repo.length ? resolveTask(ctxFor(cwd), undefined, cwd).name : undefined);
+  const each = (fn) => {
+    const name = named();
+    return acrossRepos(cwd, flags.repo, (dir, here) => {
+      const ctx = ctxFor(dir);
+      return fn(ctx, resolveTask(ctx, name, here ? cwd : dir));
+    });
+  };
+  switch (cmd) {
+    case "inspect":
+      return cmdInspect(cwd);
+    case "context":
+      return cmdContext(cwd);
+    case "sync":
+      return acrossRepos(cwd, flags.repo, (dir) => cmdSync(ctxFor(dir)));
+    case "status":
+      return acrossRepos(cwd, flags.repo, (dir) => cmdStatus(ctxFor(dir)));
+    case "start": {
+      // Siblings get the same objective; their scope starts at the whole repository.
+      const sibling = { ...flags, scope: ["."], base: undefined };
+      return acrossRepos(cwd, flags.repo, (dir, here) => cmdStart(ctxFor(dir), args[0], here ? flags : sibling));
+    }
+    case "adopt": {
+      const here = cmdAdopt(ctxFor(cwd), args[0], flags, cwd);
+      if (!flags.repo.length) return here;
+      const sibling = { ...flags, objective: here.task.objective, scope: ["."] };
+      return acrossRepos(cwd, flags.repo, (dir, first) => (first ? here : cmdStart(ctxFor(dir), here.task.name, sibling)));
+    }
+    case "check":
+      return each(cmdCheck);
+    case "land": {
+      // A concerted push: every repository's gate passes before any of them commits or pushes.
+      if (flags.repo.length && !flags.merged) each((ctx, task) => gate(ctx, task));
+      return each((ctx, task) => cmdLand(ctx, task, flags));
+    }
+    case "abandon":
+      return each(cmdAbandon);
+    default: {
+      const src = fs.readFileSync(new URL(import.meta.url), "utf8");
+      return src.split("\n").slice(1, 19).map((l) => l.replace(/^\/\/ ?/, "")).join("\n");
+    }
+  }
+}
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(new URL(import.meta.url).pathname)) {
+  try {
+    const out = run(process.argv.slice(2));
+    if (typeof out === "string") {
+      if (out) console.log(out);
+    } else console.log(JSON.stringify(out, null, 2));
+  } catch (e) {
+    if (process.argv[2] === "context") process.exit(0); // hooks stay silent
+    console.error(`workbench: ${e instanceof WorkbenchError ? e.message : e.stack}`);
+    process.exit(1);
+  }
+}
