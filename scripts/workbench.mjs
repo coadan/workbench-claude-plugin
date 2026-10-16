@@ -9,8 +9,8 @@
 //   sync                            fetch the base (non-local modes) and report drift;
 //                                   in a task with an open PR, sync a changed pr.md to it
 //   status                          list tasks and their state
-//   start <name> --objective <text> --scope <path> [--scope <path>...] [--base <ref>]
-//   adopt [name] [--objective <text>] [--scope <path>...]   make the current worktree task <name>
+//   start <name> [--base <ref>]   a new worktree and task <name>; its data goes in plan.md's front matter
+//   adopt [name]   make the current worktree task <name>
 //   check [name]                    run registered checks, write the receipt
 //   land [name] --message <text> [--draft true]
 //                                   commit, verify receipt + review, deliver by mode
@@ -79,7 +79,7 @@ function loadConfig(root) {
         mode: raw.mode,
         branch: raw.branch || "main",
         remote: raw.remote || "origin",
-        branchPrefix: raw.branchPrefix ?? "wb/",
+        branchPrefix: raw.branchPrefix ?? "claude/",
         integrate: raw.integrate || "merge", // merge | rebase: how a moved base is brought in
         prepare: raw.hooks?.prepare || [],
         check: raw.hooks?.check || [],
@@ -209,16 +209,20 @@ function runHooks(hooks, cwd, logFile) {
   return results;
 }
 
+// plan.md opens with front matter, the task's data: its Conventional Commits type, its objective and its
+// scope. sync and land apply it; nothing else writes it once the task exists.
+function frontMatterOf(task) {
+  return `---
+type: ${task.type || ""}
+objective: ${task.objective}
+scope:
+${task.scope.map((s) => `  - ${s}`).join("\n")}
+---
+`;
+}
+
 function planTemplate(task) {
-  return `# ${task.name}
-
-## Objective
-
-${task.objective}
-
-## Scope
-
-${task.scope.map((s) => `- \`${s}\``).join("\n")}
+  return `${frontMatterOf(task)}# ${task.name}
 
 ## Steps
 
@@ -228,6 +232,73 @@ ${task.scope.map((s) => `- \`${s}\``).join("\n")}
 
 - [ ]
 `;
+}
+
+const unquote = (v) => v.trim().replace(/^(["'])(.*)\1$/, "$2");
+
+// The front matter's keys: "key: value", "key: [a, b]", or "key:" followed by "  - item" lines.
+function readFrontMatter(text) {
+  const m = text.match(/^---\n([\s\S]*?)\n---\n/);
+  if (!m) return null;
+  const data = {};
+  let list = null;
+  for (const line of m[1].split("\n")) {
+    const item = line.match(/^\s+-\s*(.*)$/);
+    if (item && list) {
+      if (!Array.isArray(data[list])) data[list] = [];
+      data[list].push(unquote(item[1]));
+      continue;
+    }
+    const kv = line.match(/^([a-z]+):\s*(.*)$/);
+    if (!kv) continue;
+    const [, k, v] = kv;
+    list = v === "" ? k : null;
+    data[k] = /^\[.*\]$/.test(v) ? v.slice(1, -1).split(",").map(unquote).filter(Boolean) : unquote(v);
+  }
+  return data;
+}
+
+// The task as its plan.md states it: type, objective and scope from the front matter, the rest from task.json.
+// A plan without front matter (an earlier version's) leaves task.json as it is.
+function withPlan(ctx, task) {
+  const f = path.join(taskDir(ctx, task.name), "plan.md");
+  const data = fs.existsSync(f) ? readFrontMatter(fs.readFileSync(f, "utf8")) : null;
+  if (!data) return task;
+  const type = data.type || undefined;
+  if (type !== undefined && !TYPES.includes(type)) fail(`type in plan.md: one of ${TYPES.join(", ")}`);
+  const scope = Array.isArray(data.scope) ? data.scope : data.scope ? [data.scope] : task.scope;
+  return { ...task, type, objective: data.objective || task.objective, scope: scope.length ? scope : ["."] };
+}
+
+// A branch is pushed once land pushed it, it is on the remote, or it has an upstream of its own (one cut from the
+// base tracks the base).
+function isPushed(ctx, task, wt) {
+  if (task.pushed) return true;
+  const current = tryGit(wt, "branch", "--show-current").out;
+  if (current && tryGit(wt, "rev-parse", "--verify", "--quiet", `refs/remotes/${ctx.cfg.remote}/${current}`).ok) return true;
+  const up = tryGit(wt, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}");
+  return up.ok && up.out !== `${ctx.cfg.remote}/${ctx.cfg.branch}`;
+}
+
+// Apply plan.md to the task: the record takes its type, objective and scope, and an unpushed branch takes the
+// name they give, <type>/<name>. A pushed branch keeps its name: its PR is on it.
+function applyPlan(ctx, task) {
+  const f = path.join(taskDir(ctx, task.name), "plan.md");
+  if (!fs.existsSync(f) || !readFrontMatter(fs.readFileSync(f, "utf8"))) return undefined; // an earlier version's plan
+  Object.assign(task, withPlan(ctx, task));
+  const want = branchOf(ctx, task.name, task.type);
+  let note;
+  if (task.branch !== want && fs.existsSync(task.path)) {
+    if (isPushed(ctx, task, task.path)) note = `${task.branch} is pushed, so it keeps its name (plan.md's type gives ${want})`;
+    else {
+      if (tryGit(ctx.root, "rev-parse", "--verify", `refs/heads/${want}`).ok) fail(`branch ${want} already exists`);
+      git(task.path, "branch", "-m", task.branch, want);
+      note = `renamed ${task.branch} to ${want}`;
+      task.branch = want;
+    }
+  }
+  writeTask(ctx, task);
+  return note;
 }
 
 function reviewTemplate(receipt) {
@@ -273,26 +344,30 @@ function cmdInspect(cwd) {
 // Report drift from the base. Inside a pr-mode task with an open PR, also bring the PR's
 // title and description in line with a changed pr.md (no push: code goes up through land).
 function cmdSync(ctx, task) {
+  const applied = task ? withLock(ctx, () => applyPlan(ctx, task)) : undefined;
   fetchBase(ctx);
   const ref = baseRef(ctx);
   const head = git(ctx.root, "rev-parse", "HEAD");
   const base = git(ctx.root, "rev-parse", ref);
   const counts = tryGit(ctx.root, "rev-list", "--left-right", "--count", `HEAD...${ref}`).out.split(/\s+/);
   const recent = git(ctx.root, "log", "--oneline", "-8", ref);
-  const out = { base: ref, baseSha: base, primaryHead: head, ahead: Number(counts[0] || 0), behind: Number(counts[1] || 0), recent };
+  const out = { base: ref, baseSha: base, primaryHead: head, ahead: Number(counts[0] || 0), behind: Number(counts[1] || 0), recent, ...(task && { task: task.name, branch: task.branch, note: applied }) };
   if (!task || ctx.cfg.mode !== "pr" || !fs.existsSync(path.join(taskDir(ctx, task.name), "pr.md"))) return out;
   const open = openPrFor(task);
-  if (!open) return { ...out, task: task.name, pr: null, note: "no open PR for this task; land opens it" };
+  if (!open) return { ...out, pr: null, note: [applied, "no open PR for this task; land opens it"].filter(Boolean).join("; ") };
   return withLock(ctx, () => {
     const pr = updatePr(task, open, readPrMd(ctx, task));
     writeTask(ctx, task);
-    return { ...out, task: task.name, pr: pr.url, prAction: pr.action };
+    return { ...out, pr: pr.url, prAction: pr.action };
   });
 }
 
 function cmdStatus(ctx) {
   return taskNames(ctx).map((n) => {
-      const t = readTask(ctx, n);
+      let t = readTask(ctx, n);
+      try {
+        t = withPlan(ctx, t);
+      } catch {} // a malformed plan shows when the task's own sync or check runs
       const live = fs.existsSync(t.path);
       const dirty = live ? tryGit(t.path, "status", "--porcelain").out.split("\n").filter(Boolean).length : 0;
       const receipt = path.join(taskDir(ctx, n), "receipt.json");
@@ -307,10 +382,19 @@ function cmdStatus(ctx) {
     });
 }
 
-const PLACEHOLDER = (name) => `Agent task ${name}, started from Claude Code. Write the objective, steps and acceptance in plan.md before editing.`;
+const PLACEHOLDER = (name) => `Task ${name}: write its type, objective and scope here, then run sync.`;
+const LEGACY_PLACEHOLDER = (name) => `Agent task ${name}, started from Claude Code. Write the objective, steps and acceptance in plan.md before editing.`;
 
 function checkName(name) {
   if (!NAME.test(name || "")) fail("task name: lowercase letters, digits and dashes, starting with a letter or digit");
+}
+
+// The Conventional Commits types a task's branch can start with.
+const TYPES = ["feat", "fix", "docs", "chore", "refactor", "test", "ci", "build", "perf", "style", "revert"];
+
+// A task's branch: <type>/<name> when the task has a type, else the policy's branchPrefix (default claude/).
+function branchOf(ctx, name, type) {
+  return type ? `${type}/${name}` : `${ctx.cfg.branchPrefix}${name}`;
 }
 
 // Write the task record and plan for a worktree that exists, then run the prepare hooks.
@@ -328,23 +412,22 @@ function register(ctx, task) {
   return { task, prepare: prep, plan: path.join(dir, "plan.md") };
 }
 
-function cmdStart(ctx, name, flags) {
+// seed: the front matter values a sibling repository's task starts from (adopt --repo, start --repo).
+function cmdStart(ctx, name, flags, seed = {}) {
   checkName(name);
-  if (!flags.objective) fail("--objective is required");
-  if (!flags.scope.length) fail("at least one --scope is required");
   return withLock(ctx, () => {
     excludeWorkbench(ctx);
     if (fs.existsSync(taskDir(ctx, name))) fail(`task ${name} already exists`);
     if (!flags.base) fetchBase(ctx); // an explicit --base is used as is, offline
     const ref = flags.base || baseRef(ctx);
     const baseSha = git(ctx.root, "rev-parse", ref);
-    const branch = `${ctx.cfg.branchPrefix}${name}`;
+    const branch = branchOf(ctx, name, seed.type);
     if (tryGit(ctx.root, "rev-parse", "--verify", `refs/heads/${branch}`).ok) fail(`branch ${branch} already exists`);
     const wt = worktreePath(ctx, name);
     if (fs.existsSync(wt)) fail(`${wt} already exists; run adopt inside it`);
     git(ctx.root, "worktree", "add", "-b", branch, wt, baseSha);
     copyWorktreeInclude(ctx.root, wt);
-    return register(ctx, { name, objective: flags.objective, scope: flags.scope, branch, path: wt, base: ref, baseSha, mode: ctx.cfg.mode, state: "active", created: new Date().toISOString() });
+    return register(ctx, { name, type: seed.type, objective: seed.objective || PLACEHOLDER(name), scope: ["."], branch, path: wt, base: ref, baseSha, mode: ctx.cfg.mode, state: "active", created: new Date().toISOString() });
   });
 }
 
@@ -352,7 +435,7 @@ function cmdStart(ctx, name, flags) {
 // names it claude/<random>), or rename a task an earlier version's WorktreeCreate hook
 // made under that random name. The branch becomes <branchPrefix><name> while it is
 // unpushed, so one task name is one branch name in every repository.
-function cmdAdopt(ctx, name, flags, cwd) {
+function cmdAdopt(ctx, name, cwd) {
   const top = tryGit(cwd, "rev-parse", "--show-toplevel");
   if (!top.ok) fail("adopt runs inside a git worktree");
   const wt = real(top.out);
@@ -363,25 +446,22 @@ function cmdAdopt(ctx, name, flags, cwd) {
     const before = task && { ...task };
     name = name || task?.name || taskName(path.basename(wt));
     checkName(name);
+    const type = task ? withPlan(ctx, task).type : undefined;
     if (task && task.name !== name) {
       if (fs.existsSync(taskDir(ctx, name))) fail(`task ${name} already exists`);
       fs.renameSync(taskDir(ctx, task.name), taskDir(ctx, name));
-      if (task.objective === PLACEHOLDER(task.name)) task.objective = PLACEHOLDER(name);
+      if ([PLACEHOLDER(task.name), LEGACY_PLACEHOLDER(task.name)].includes(task.objective)) task.objective = PLACEHOLDER(name);
       task.name = name;
     } else if (!task && fs.existsSync(taskDir(ctx, name))) fail(`task ${name} already exists for another worktree`);
-    const want = `${ctx.cfg.branchPrefix}${name}`;
+    const want = branchOf(ctx, name, type);
     const current = tryGit(wt, "branch", "--show-current").out;
     if (!current) fail(`${wt} has a detached HEAD; check out a branch first`);
     if (current !== want) {
-      // A branch cut from the base tracks it; only an upstream of its own means it was pushed.
-      const up = tryGit(wt, "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}");
-      if (up.ok && up.out !== `${ctx.cfg.remote}/${ctx.cfg.branch}`) fail(`branch ${current} is pushed; it keeps its name (start a new task to get ${want})`);
+      if (isPushed(ctx, task || {}, wt)) fail(`branch ${current} is pushed; it keeps its name (start a new task to get ${want})`);
       if (tryGit(ctx.root, "rev-parse", "--verify", `refs/heads/${want}`).ok) fail(`branch ${want} already exists`);
       git(wt, "branch", "-m", current, want);
     }
     if (task) {
-      if (flags.objective) task.objective = flags.objective;
-      if (flags.scope.length) task.scope = flags.scope;
       task.branch = want;
       writeTask(ctx, task);
       // Rewrite the plan only while it is still the untouched template.
@@ -392,7 +472,7 @@ function cmdAdopt(ctx, name, flags, cwd) {
     fetchBase(ctx);
     const ref = baseRef(ctx);
     const baseSha = git(wt, "merge-base", "HEAD", ref);
-    const res = register(ctx, { name, objective: flags.objective || PLACEHOLDER(name), scope: flags.scope.length ? flags.scope : ["."], branch: want, path: wt, base: ref, baseSha, mode: ctx.cfg.mode, state: "active", created: new Date().toISOString(), adopted: true });
+    const res = register(ctx, { name, objective: PLACEHOLDER(name), scope: ["."], branch: want, path: wt, base: ref, baseSha, mode: ctx.cfg.mode, state: "active", created: new Date().toISOString(), adopted: true });
     return { ...res, renamedFrom: current !== want ? current : undefined };
   });
 }
@@ -406,7 +486,7 @@ function cmdCheck(ctx, task) {
   const before = treeOf(task.path);
   const results = runHooks(ctx.cfg.check, task.path, log);
   const after = treeOf(task.path);
-  const scope = outOfScope(task, task.path);
+  const scope = outOfScope(withPlan(ctx, task), task.path);
   const receipt = {
     tree: after,
     base: task.baseSha,
@@ -460,7 +540,8 @@ function integrateRemoteBranch(ctx, task) {
   if (ctx.cfg.mode !== "pr" || !task.pushed) return false;
   if (!tryGit(task.path, "fetch", "--quiet", ctx.cfg.remote, task.branch).ok) return false; // not on the remote (yet)
   const tip = git(task.path, "rev-parse", "FETCH_HEAD");
-  if (tryGit(task.path, "merge-base", "--is-ancestor", tip, "HEAD").ok) return false;
+  // Still land's own last push: nothing from elsewhere, and a rewrite here replaces it (leaseOf).
+  if (tip === task.pushed || tryGit(task.path, "merge-base", "--is-ancestor", tip, "HEAD").ok) return false;
   const r = tryGit(task.path, "merge", "--no-edit", tip);
   if (!r.ok) fail(`merging ${ctx.cfg.remote}/${task.branch} failed; resolve in ${task.path} and re-run: ${r.err || r.out}`);
   return true;
@@ -470,6 +551,7 @@ function cmdLand(ctx, task, flags) {
   return withLock(ctx, () => {
     if (flags.merged) return closeAfterMerge(ctx, task, flags.merged);
     if (!flags.message) fail("--message is required");
+    applyPlan(ctx, task);
     gate(ctx, task);
     // In pr mode land ends at an open PR whose title and description come from pr.md.
     const prMd = ctx.cfg.mode === "pr" && !flags.noPr ? readPrMd(ctx, task) : null;
@@ -500,7 +582,7 @@ function cmdLand(ctx, task, flags) {
       fetchBase(ctx);
       return finish(ctx, task, head);
     }
-    const r = tryGit(task.path, "push", "-u", ctx.cfg.remote, task.branch);
+    const r = tryGit(task.path, "push", "-u", ...leaseOf(ctx, task), ctx.cfg.remote, task.branch);
     if (!r.ok) fail(`push of ${task.branch} failed: ${r.err}`);
     task.state = "pushed";
     task.pushed = head;
@@ -518,6 +600,17 @@ function cmdLand(ctx, task, flags) {
         : "pushed to the open PR. Merging needs the repository's own approval",
     };
   });
+}
+
+// A PR branch whose remote tip is still the commit land last pushed has had no one else's push, so it is ours to
+// rewrite (an amended commit, a rebase onto a moved base): push it with a lease on that commit, which git refuses
+// if anyone pushes in between. A branch someone else pushed to goes up as a plain push, after their commits were
+// merged in (integrateRemoteBranch).
+function leaseOf(ctx, task) {
+  if (!task.pushed) return [];
+  if (!tryGit(task.path, "fetch", "--quiet", ctx.cfg.remote, task.branch).ok) return [];
+  if (git(task.path, "rev-parse", "FETCH_HEAD") !== task.pushed) return [];
+  return [`--force-with-lease=refs/heads/${task.branch}:${task.pushed}`];
 }
 
 // The forge CLI (gh), overridable for tests.
@@ -629,7 +722,7 @@ function cmdContext(cwd) {
   const top = tryGit(cwd, "rev-parse", "--show-toplevel");
   if (!current && top.ok && real(top.out) !== real(root)) {
     const branch = tryGit(cwd, "branch", "--show-current").out || "detached";
-    lines.push("", `This worktree (${top.out}, branch ${branch}) is not a Workbench task yet. Before editing, and always before the first push, run adopt <name> --objective <text> --scope <path>: <name> is the feature's name, and the branch becomes ${cfg.branchPrefix}<name> to match the other repositories.`);
+    lines.push("", `This worktree (${top.out}, branch ${branch}) is not a Workbench task yet. Before editing, and always before the first push, run adopt <name> (the feature's name, the same in every repository), then write the type, objective and scope in the task's plan.md front matter and run sync: the branch becomes <type>/<name> (without a type, ${cfg.branchPrefix}<name>).`);
   }
   if (current) {
     const t = current;
@@ -643,13 +736,21 @@ function cmdContext(cwd) {
       receipt ? `Last check: ${receipt.passed ? "passed" : "failed"} (${receipt.checks.map((c) => `${c.name} ${c.ok ? "ok" : "FAIL"}`).join(", ")}).` : "No check has run yet.",
       "Work only in this worktree and within the plan's scope. Before finishing: run the workbench check, review the full diff into review.md (Result: pass only when acceptance is proved), and land only when the user or repository policy authorises it.",
     );
-    if (t.objective === PLACEHOLDER(t.name)) lines.push("The objective is still the placeholder: run adopt <name> --objective <text> --scope <path> to name the task (its branch follows) and record the request.");
+    if ([PLACEHOLDER(t.name), LEGACY_PLACEHOLDER(t.name)].includes(withPlanOrTask(ctx, t).objective)) lines.push("plan.md's front matter still has the placeholder objective: write the type, objective and scope there, then run sync (the branch follows the type).");
     if (plan) lines.push("", "plan.md:", plan.length > 1500 ? plan.slice(0, 1500) + "\n…" : plan);
   }
   return lines.join("\n");
 }
 
 const CLOSED = ["landed", "abandoned", "closed"];
+
+function withPlanOrTask(ctx, task) {
+  try {
+    return withPlan(ctx, task);
+  } catch {
+    return task;
+  }
+}
 
 
 // ---------------------------------------------------------------- worktree helpers
@@ -677,15 +778,16 @@ function copyWorktreeInclude(root, wt) {
 // ---------------------------------------------------------------- CLI
 
 function parse(argv) {
-  const flags = { scope: [], repo: [] };
+  const flags = { repo: [] };
   const pos = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a.startsWith("--")) {
       const k = a.slice(2);
+      if (["objective", "scope", "type"].includes(k)) fail(`${a} is gone: write type, objective and scope in the task's plan.md front matter, then run sync`);
       const v = argv[i + 1];
       if (v === undefined || v.startsWith("--")) fail(`${a} needs a value`);
-      if (k === "scope" || k === "repo") flags[k].push(v);
+      if (k === "repo") flags[k].push(v);
       else flags[k] = v;
       i++;
     } else pos.push(a);
@@ -722,23 +824,34 @@ export function run(argv, cwd = process.cwd()) {
       return cmdInspect(cwd);
     case "context":
       return cmdContext(cwd);
-    case "sync":
-      return acrossRepos(cwd, flags.repo, (dir, here) => {
+    case "sync": {
+      const here = args[0] ? readTask(ctxFor(cwd), args[0]) : taskAt(ctxFor(cwd), cwd);
+      // A feature's branch is one name in every repository, so its plans name one type.
+      const taskIn = (ctx, first) => (first ? here : here && taskNames(ctx).includes(here.name) ? readTask(ctx, here.name) : null);
+      if (here && flags.repo.length) {
+        const type = withPlan(ctxFor(cwd), here).type;
+        acrossRepos(cwd, flags.repo, (dir, first) => {
+          const ctx = ctxFor(dir);
+          const t = taskIn(ctx, first);
+          const theirs = t && withPlan(ctx, t).type;
+          if (t && theirs !== type) fail(`one type across repositories: ${type || "none"} here, ${theirs || "none"} in ${ctx.root}`);
+        });
+      }
+      return acrossRepos(cwd, flags.repo, (dir, first) => {
         const ctx = ctxFor(dir);
-        return cmdSync(ctx, here ? taskAt(ctx, cwd) : null);
+        return cmdSync(ctx, taskIn(ctx, first));
       });
+    }
     case "status":
       return acrossRepos(cwd, flags.repo, (dir) => cmdStatus(ctxFor(dir)));
-    case "start": {
-      // Siblings get the same objective; their scope starts at the whole repository.
-      const sibling = { ...flags, scope: ["."], base: undefined };
-      return acrossRepos(cwd, flags.repo, (dir, here) => cmdStart(ctxFor(dir), args[0], here ? flags : sibling));
-    }
+    case "start":
+      return acrossRepos(cwd, flags.repo, (dir, here) => cmdStart(ctxFor(dir), args[0], here ? flags : { ...flags, base: undefined }));
     case "adopt": {
-      const here = cmdAdopt(ctxFor(cwd), args[0], flags, cwd);
+      const here = cmdAdopt(ctxFor(cwd), args[0], cwd);
       if (!flags.repo.length) return here;
-      const sibling = { ...flags, objective: here.task.objective, scope: ["."] };
-      return acrossRepos(cwd, flags.repo, (dir, first) => (first ? here : cmdStart(ctxFor(dir), here.task.name, sibling)));
+      // Siblings start from this task's type and objective; their scope starts at the whole repository.
+      const { type, objective } = withPlan(ctxFor(cwd), here.task);
+      return acrossRepos(cwd, flags.repo, (dir, first) => (first ? here : cmdStart(ctxFor(dir), here.task.name, flags, { type, objective })));
     }
     case "check":
       return each(cmdCheck);

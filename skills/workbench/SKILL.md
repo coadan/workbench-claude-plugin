@@ -20,16 +20,28 @@ Run `inspect`. The configuration is `.workbench.json` at the repository root (sh
 - **`hooks.prepare`:** commands run in a new worktree.
 - **`hooks.check`:** commands that verify it.
 
-Commands are argument arrays, run without a shell. Add `branchPrefix`, `branch`, `remote` and `integrate` (`merge` or `rebase`) as the repository requires; a repository that forbids rebase uses `merge`.
+Commands are argument arrays, run without a shell. Add `branchPrefix` (a task's branch prefix while its plan names no type; default `claude/`), `branch`, `remote` and `integrate` (`merge` or `rebase`) as the repository requires; a repository that forbids rebase uses `merge`.
 
 ## Work a task
 
 1. **Sync and read.** Run `sync` and read the recent commits it returns, before planning. Repeat after compaction and before delegating.
-2. **Start.** In a session Claude Code already put in a worktree (`.claude/worktrees/<name>`), run `adopt <name> --objective "<outcome>" --scope <path>` there. Otherwise run `start <name> --objective "<outcome>" --scope <path>` from the primary checkout. Repeat `--scope` for each path. Pick `<name>` for the feature, not the session: it becomes branch `<branchPrefix><name>` in every repository. Work only in the task's worktree; never edit the primary checkout for a task. Fill the plan's Steps and Acceptance in `.workbench/tasks/<name>/plan.md` before editing.
+2. **Start.** In a session Claude Code already put in a worktree (`.claude/worktrees/<name>`), run `adopt <name>` there. Otherwise run `start <name>` from the primary checkout. Pick `<name>` for the feature, not the session: the same `<name>` in every repository. Work only in the task's worktree; never edit the primary checkout for a task.
+3. **Write the task's data, then sync.** The task's data is the front matter of `.workbench/tasks/<name>/plan.md`, and no command takes it as flags:
+   ```markdown
+   ---
+   type: feat
+   objective: <the outcome the user asked for>
+   scope:
+     - <path>
+   ---
+   ```
+   - `type` is the feature's Conventional Commits type (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `ci`, `build`, `perf`, `style`, `revert`). Use the same type in every repository's plan, even where that repository's PR title takes another type: the branch is `<type>/<name>` everywhere, and `sync --repo` refuses different types.
+   - Then run `sync`: it applies the front matter, renaming the unpushed branch to `<type>/<name>`. Without a type the branch stays `<branchPrefix><name>`, else `claude/<name>`.
+   - Fill the plan's Steps and Acceptance below the front matter before editing. To change the scope or type later, edit the file and `sync` again; a pushed branch keeps its name.
    For a feature that spans repositories, give each repository its own desktop-app worktree session that adopts the same `<name>` (see "Pull requests belong to the app"). For local-only work, `--repo <path>` on `adopt` or `start` creates the sibling task in one go (for example `--repo ../app`). Either way, `status`, `check` and `land` take `--repo` to act on every repository.
-3. **Implement within scope.** The receipt lists files changed outside scope.
-4. **Check.** Run `check`. It runs every registered check, writes `check.log` and `receipt.json`, and binds the receipt to a hash of the whole tree. A check that changes files voids verification.
-5. **Review.** Read the full diff (`git -C <worktree> diff <baseSha>` plus untracked files). Then edit `review.md`: keep its `Tree:` and `Base:` lines, set `Result: pass` only when the acceptance items are proved, and record the findings, resolutions and limitations. Any later change to the tree requires `check` and review again.
+4. **Implement within scope.** The receipt lists files changed outside scope.
+5. **Check.** Run `check`. It runs every registered check, writes `check.log` and `receipt.json`, and binds the receipt to a hash of the whole tree. A check that changes files voids verification.
+6. **Review.** Read the full diff (`git -C <worktree> diff <baseSha>` plus untracked files). Then edit `review.md`: keep its `Tree:` and `Base:` lines, set `Result: pass` only when the acceptance items are proved, and record the findings, resolutions and limitations. Any later change to the tree requires `check` and review again.
 
 ## Deliver
 
@@ -49,7 +61,7 @@ It commits through the repository's hooks and never bypasses them. If the base h
 2. Run `check`, and review again.
 3. Run `land --message "<subject>"` again.
 
-If the PR branch gained commits elsewhere (a suggestion committed on the forge, Auto-fix in another session), `land` merges them in and stops at `branch-moved`; run check and review again, then land. To change only the title or description, edit `pr.md` and run `sync` inside the worktree; that pushes no code.
+If the PR branch gained commits elsewhere (a suggestion committed on the forge, Auto-fix in another session), `land` merges them in and stops at `branch-moved`; run check and review again, then land. A PR branch no one else has pushed to is the task's to rewrite: when its remote tip is still `land`'s last push, `land` pushes an amended commit or a rebase with `--force-with-lease` on that push, and git refuses it if anyone pushed in between. To change only the title or description, edit `pr.md` and run `sync` inside the worktree; that pushes no code.
 
 ## Pull requests belong to the app
 
@@ -62,9 +74,10 @@ From the push on, the Claude desktop app tracks the PR. It binds every PR a sess
 
 ## Started by Claude Code
 
-The desktop app, `claude -w <name>`, a subagent with `isolation: worktree`, and an isolated background session make their own worktree under `.claude/worktrees/`. The app gives it a random name and branch (`claude/<random>`). The session-start context names that branch and asks for `adopt`. Before editing, and always before the first push:
-1. Run `adopt <feature-name> --objective "<the user's request>" --scope <path>` inside the worktree. This registers the task, runs the prepare hooks in place, and renames the branch to `<branchPrefix><feature-name>`. A branch already pushed under its own name keeps it.
-2. Continue from step 3 of "Work a task".
+The desktop app, `claude -w <name>`, a subagent with `isolation: worktree`, and an isolated background session make their own worktree under `.claude/worktrees/`. The app gives it a random name and a branch under the app's own prefix. The session-start context names that branch and asks for `adopt`. Before editing, and always before the first push:
+1. Run `adopt <feature-name>` inside the worktree. This registers the task, writes its plan, runs the prepare hooks in place, and renames the branch to `<branchPrefix><feature-name>`. A branch already pushed under its own name keeps it.
+2. Write the type, objective (the user's request) and scope in the plan's front matter and run `sync`; the branch becomes `<type>/<feature-name>`.
+3. Continue from step 4 of "Work a task".
 
 Worktree hooks (`WorktreeCreate`, `WorktreeRemove`) are not part of this flow. If your settings still carry them from an earlier version, the app refuses `sync_with_base_branch` in those sessions.
 

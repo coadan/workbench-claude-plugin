@@ -2,8 +2,8 @@
 
 This is the Claude Code version of [workbench-codex-plugin](https://github.com/coadan/workbench-codex-plugin). Use it to iterate on a feature locally, across one or more repositories, before you push it all for review at once. Every task gets:
 - a git worktree that Claude Code owns, at `<repo>/.claude/worktrees/<name>`;
-- the same branch, `<branchPrefix><name>`, in every repository it spans;
-- a plan;
+- the same branch, `<type>/<name>`, in every repository it spans;
+- a plan whose front matter is the task's data (type, objective, scope), applied by `sync`;
 - the repository's own checks;
 - a review bound to a hash of the exact tree it approves.
 
@@ -24,8 +24,10 @@ The plugin carries the skill and the context hooks. It needs no `WorktreeCreate`
 Then open a worktree session in the desktop app (or run `claude -w <name>`) in a configured repository, and adopt it as the session's first step:
 
 ```bash
-node /path/to/workbench-claude-plugin/scripts/workbench.mjs adopt fix-search --objective "<outcome>" --scope src/search
+node /path/to/workbench-claude-plugin/scripts/workbench.mjs adopt search-ranking
 ```
+
+Write the task's type, objective and scope in the front matter of its `plan.md` (below), then run `sync`.
 
 Or run the engine directly:
 
@@ -57,24 +59,47 @@ Put one of these files in the repository:
 |---|---|
 | `mode` | Required: `local`, `direct` or `pr`. A remote existing does not select PR mode |
 | `branch`, `remote` | The base branch and its remote. Defaults: `main`, `origin` |
-| `branchPrefix` | Prefix for task branches. Default: `wb/` |
+| `branchPrefix` | Prefix for a task's branch while its plan names no type. Default: `claude/` |
 | `integrate` | How a moved base enters a task branch: `merge` (default) or `rebase` |
 | `hooks.prepare` | Commands run in a new worktree. A failure keeps the worktree for diagnosis |
 | `hooks.check` | Commands that verify a task. A check that changes files voids verification |
 
 Commands are argument arrays and run without a shell.
 
+## The task's data: plan.md front matter
+
+A task's type, objective and scope live in one place, the front matter of `<repo>/.workbench/tasks/<name>/plan.md`. You write the file; `sync` and `land` apply it. No command takes them as flags.
+
+```markdown
+---
+type: feat
+objective: Pick a dev profile, staging or local, for make up
+scope:
+  - platform/dev
+  - Makefile
+---
+# platform-dev-profiles
+
+## Steps
+…
+```
+
+- **`type`:** a Conventional Commits type (`feat`, `fix`, `docs`, `chore`, `refactor`, `test`, `ci`, `build`, `perf`, `style`, `revert`). It names the branch: `<type>/<name>`. The type belongs to the feature, not to one PR: a feature's hub PR may be `docs(…)` and its app PR `feat(…)`, but both branches carry the plan's one type, so the branch name is the same in every repository. `sync --repo` refuses plans that name different types.
+- **`objective`** and **`scope`:** what the task is for, and the paths it may change. `check` reads the scope from the plan as it stands and lists the files changed outside it.
+- **The branch name, in order:** `<type>/<name>` when the plan names a type; else the policy's `branchPrefix` and `<name>`; else `claude/<name>`. `sync` and `land` rename an unpushed branch to match. A pushed branch keeps its name, since its PR is on it, and `sync` says so.
+- **`start` and `adopt`** write the front matter with a placeholder objective and scope `.`; the session-start context asks for it to be filled in until it is.
+
 ## Commands
 
 | Command | Does |
 |---|---|
 | `inspect` | Shows the resolved configuration |
-| `sync` | Fetches the base (in direct and pr modes) and reports drift and recent commits. Inside a `pr`-mode task with an open PR, it also brings the PR's title and description in line with a changed `pr.md`, without pushing |
+| `sync [name]` | Inside a task (or for the task named), applies `plan.md`'s front matter: the task record takes its type, objective and scope, and an unpushed branch is renamed to `<type>/<name>`. Then fetches the base (in direct and pr modes) and reports drift and recent commits. In a `pr`-mode task with an open PR, it also brings the PR's title and description in line with a changed `pr.md`, without pushing |
 | `status` | Lists tasks: state, changed files, whether the current tree is verified, and `worktreeGone` for an open task whose worktree Claude Code has removed |
-| `start <name> --objective <text> --scope <path>… [--base <ref>]` | Creates branch `<branchPrefix><name>` and the worktree `.claude/worktrees/<name>`, writes `plan.md`, runs the prepare hooks. An explicit `--base` skips the fetch |
-| `adopt [name] [--objective <text>] [--scope <path>…]` | Run inside the worktree Claude Code put the session in (the desktop app names it `.claude/worktrees/<random>` on `claude/<random>`). Registers it as task `<name>`, which defaults to the directory name, and runs the prepare hooks in place. A task an earlier version's hook made under a random name is renamed instead. An unpushed branch becomes `<branchPrefix><name>`; one pushed under its own name keeps it, so adopt before the first push. A plan still at its template is rewritten |
+| `start <name> [--base <ref>]` | Creates the worktree `.claude/worktrees/<name>` on branch `<branchPrefix><name>`, writes `plan.md` with its front matter, runs the prepare hooks. An explicit `--base` skips the fetch |
+| `adopt [name]` | Run inside the worktree Claude Code put the session in (the desktop app names it `.claude/worktrees/<random>` on `<app prefix>/<random>`). Registers it as task `<name>`, which defaults to the directory name, writes `plan.md` with its front matter and runs the prepare hooks in place. A task an earlier version's hook made under a random name is renamed instead. An unpushed branch becomes `<branchPrefix><name>` (or `<type>/<name>` when the plan already names a type); one pushed under its own name keeps it, so adopt before the first push. A plan still at its template is rewritten |
 | `check [name]` | Runs the checks and writes `check.log` and `receipt.json` (tree hash, base, results, files out of scope), plus a `review.md` template |
-| `land [name] --message <text> [--draft true]` | Requires a passing receipt and `review.md` (`Result: pass`) bound to the current tree and base. Then commits (through the repository's hooks), integrates a moved base, and delivers by mode. In `pr` mode it pushes the branch, then opens the PR from the task's `pr.md` or, when the PR is already open, updates it if `pr.md` changed. It records state `pushed`. PRs open ready for review unless `--draft true` is given. Run it again for every later round |
+| `land [name] --message <text> [--draft true]` | Applies `plan.md` as `sync` does. Requires a passing receipt and `review.md` (`Result: pass`) bound to the current tree and base. Then commits (through the repository's hooks), integrates a moved base, and delivers by mode. In `pr` mode it pushes the branch, then opens the PR from the task's `pr.md` or, when the PR is already open, updates it if `pr.md` changed. It records state `pushed`. PRs open ready for review unless `--draft true` is given. Run it again for every later round |
 | `land [name] --merged <sha>` | After a PR merges: confirms the merge against the PR branch's last pushed state (comparing patches for a squash or rebase merge) and removes the worktree |
 | `abandon <name>` | Removes a clean worktree (if it still exists) and keeps the evidence and the branch |
 
@@ -88,9 +113,10 @@ Task evidence lives under `<repo>/.workbench/tasks/<name>/` (`task.json`, `plan.
 
 | Command | Across repositories |
 |---|---|
-| `start <name> … --repo ../app` | Starts `<name>` in each one. Siblings get the same objective, with scope `.` |
-| `adopt <name> … --repo ../app` | Adopts the current worktree, then starts `<name>` in each sibling |
-| `status`, `sync`, `check`, `abandon` with `--repo` | Run in each one |
+| `start <name> --repo ../app` | Starts `<name>` in each one |
+| `adopt <name> --repo ../app` | Adopts the current worktree, then starts `<name>` in each sibling with this plan's type and objective, and scope `.` |
+| `sync --repo ../app` | Refuses when the repositories' plans name different types; otherwise applies each repository's own plan |
+| `status`, `check`, `abandon` with `--repo` | Run in each one |
 | `land --message <text> --repo ../app` | The concerted push: every repository's receipt and review must pass first, so a failing one stops all of them before anything is committed or pushed |
 
 ## Pull request descriptions: pr.md
@@ -120,10 +146,12 @@ If the PR branch has commits the worktree lacks, `land` merges them in first and
 
 A change to the description alone needs only an edit to `pr.md` and a `sync`.
 
+A PR branch no one else has pushed to is the task's to rewrite. When the branch's remote tip is still the commit `land` last pushed, `land` pushes with `--force-with-lease` on that commit, so an amended commit or a rebase onto a moved base goes up as it is; git refuses the push if anyone pushes in between. Once someone else has pushed to it, `land` merges their commits in and pushes normally.
+
 ## Sessions and pull requests
 
 The desktop app binds every PR that a session creates with `gh pr create`, in any repository, but Auto-fix and address-comments watch only the session's primary PR. `sync_with_base_branch` accepts only a worktree the app made when the session started (checked 2026-10-16: it accepted an app-made worktree both before and after `adopt` renamed its branch, and it refused worktrees a `WorktreeCreate` hook made, including one a session entered with `EnterWorktree`). A feature's PRs usually need rounds of review comments and CI fixes. So give each repository its own app worktree session:
-1. For each repository the feature touches, start a worktree session in the desktop app and run `adopt <feature> --objective … --scope …` in it, with the same `<feature>` in each. The branch is then `<branchPrefix><feature>` everywhere.
+1. For each repository the feature touches, start a worktree session in the desktop app and run `adopt <feature>` in it, with the same `<feature>` in each. Write the same `type` in each plan's front matter and run `sync`. The branch is then `<type>/<feature>` everywhere.
 2. Iterate locally from any of these sessions. Siblings are reached by `--repo`: `check --repo ../app` runs the checks there, and `land --message … --repo …` is the concerted push.
 3. Open each repository's PR from its own session: `land` there opens it from that repository's `pr.md`. With `--repo`, `land` pushes the siblings but opens a PR only in the repository it runs in, so no session ends up holding a PR it cannot watch. The app picks up only a `gh pr create` typed in the session itself, not one run inside `land`. So after the first `land`, bind the PR in that session with the app's `bind_pr` and the URL `land` printed (checked 2026-10-16). It then becomes the session's primary PR, and Auto-fix and `sync_with_base_branch` act on it.
 4. When a PR merges, archive its session; the app removes the worktree. `status` flags the task as `worktreeGone`, and `land <name> --merged <sha>` (or `abandon <name>`) closes it, keeping the evidence and the branch.
@@ -138,9 +166,9 @@ A shortcut for local work: `adopt <feature> --repo ../app` in one session create
 - the task's objective, branch and last check;
 - its `plan.md`;
 - the rule: check, review, then land only when authorised;
-- a reminder to `adopt` while the objective is still the placeholder.
+- a reminder to fill in the plan's front matter and `sync` while the objective is still the placeholder.
 
-In a linked worktree that is not a task yet, such as a new desktop-app session, they name its branch and ask for `adopt` before editing and before the first push.
+In a linked worktree that is not a task yet, such as a new desktop-app session, they name its branch and ask for `adopt`, then the front matter and `sync`, before editing and before the first push.
 
 Nothing is printed in a repository without a policy.
 

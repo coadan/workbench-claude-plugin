@@ -40,6 +40,13 @@ function writePr(dir, name, title = `feat: ${name}`, body = "What and why.\n") {
 }
 
 const checkOk = { name: "ok", command: ["node", "-e", "process.exit(0)"] };
+
+// Start task <name> with its scope written in its plan.
+function begin(dir, name, scope = ".") {
+  const s = run(["start", name], dir);
+  frontMatter(dir, name, { objective: name, scope: [scope] });
+  return s;
+}
 const taskFile = (dir, name) => path.join(dir, ".workbench", "tasks", name, "task.json");
 const readTask = (dir, name) => JSON.parse(fs.readFileSync(taskFile(dir, name), "utf8"));
 
@@ -63,7 +70,7 @@ test("context is silent in an unconfigured repository", () => {
 
 test("local lifecycle: start, check, review, land", () => {
   const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
-  const s = run(["start", "t1", "--objective", "add b", "--scope", "b.txt"], dir);
+  const s = begin(dir, "t1", "b.txt");
   assert.equal(s.task.path, path.join(dir, ".claude", "worktrees", "t1"));
   fs.writeFileSync(path.join(s.task.path, "b.txt"), "b\n");
   assert.throws(() => run(["land", "t1", "--message", "feat: b"], dir), /no receipt/);
@@ -83,7 +90,7 @@ test("local lifecycle: start, check, review, land", () => {
 
 test("a change after check voids verification", () => {
   const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
-  const s = run(["start", "t2", "--objective", "x", "--scope", "x.txt"], dir);
+  const s = begin(dir, "t2", "x.txt");
   fs.writeFileSync(path.join(s.task.path, "x.txt"), "1\n");
   run(["check", "t2"], dir);
   passReview(dir, "t2");
@@ -93,7 +100,7 @@ test("a change after check voids verification", () => {
 
 test("failing check and out-of-scope files are reported", () => {
   const dir = repo({ mode: "local", hooks: { check: [{ name: "bad", command: ["node", "-e", "process.exit(3)"] }] } });
-  const s = run(["start", "t3", "--objective", "y", "--scope", "docs"], dir);
+  const s = begin(dir, "t3", "docs");
   fs.writeFileSync(path.join(s.task.path, "outside.txt"), "o\n");
   const c = run(["check", "t3"], dir);
   assert.equal(c.receipt.passed, false);
@@ -102,7 +109,7 @@ test("failing check and out-of-scope files are reported", () => {
 
 test("pr mode pushes only the task branch; land --merged closes after a squash of the PR's last state", () => {
   const { dir, remote } = prRepo();
-  const s = run(["start", "t4", "--objective", "z", "--scope", "z.txt"], dir);
+  const s = begin(dir, "t4", "z.txt");
   fs.writeFileSync(path.join(s.task.path, "z.txt"), "z\n");
   run(["check", "t4"], dir);
   passReview(dir, "t4");
@@ -128,7 +135,7 @@ test("pr mode pushes only the task branch; land --merged closes after a squash o
 
 test("land --merged refuses a merge whose patch differs from the PR branch", () => {
   const { dir, remote } = prRepo();
-  const s = run(["start", "t6", "--objective", "z", "--scope", "z.txt"], dir);
+  const s = begin(dir, "t6", "z.txt");
   fs.writeFileSync(path.join(s.task.path, "z.txt"), "z\n");
   run(["check", "t6"], dir);
   passReview(dir, "t6");
@@ -145,15 +152,17 @@ test("land --merged refuses a merge whose patch differs from the PR branch", () 
 
 test("context lists active tasks in a configured repository", () => {
   const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
-  run(["start", "t5", "--objective", "w", "--scope", "w"], dir);
+  begin(dir, "t5", "w");
   assert.match(run(["context"], dir), /t5 \[active/);
 });
 
 test("adopt renames a hook-made task and its branch to the task's real name", () => {
   const dir = repo({ mode: "local", branchPrefix: "me/", hooks: { check: [checkOk] } });
   // What the WorktreeCreate hook makes for the app's random session name.
-  const wt = run(["start", "sharp-volhard-f2a5cf", "--objective", "Agent task sharp-volhard-f2a5cf, started from Claude Code. Write the objective, steps and acceptance in plan.md before editing.", "--scope", "."], dir).task.path;
-  const a = run(["adopt", "tax-returns", "--objective", "file the tax returns", "--scope", "tax"], wt);
+  const wt = run(["start", "sharp-volhard-f2a5cf"], dir).task.path;
+  const a = run(["adopt", "tax-returns"], wt);
+  frontMatter(dir, "tax-returns", { objective: "file the tax returns", scope: ["tax"] });
+  run(["sync"], wt);
   assert.equal(a.task.name, "tax-returns");
   assert.equal(a.task.path, wt);
   assert.equal(git(wt, "branch", "--show-current"), "me/tax-returns");
@@ -168,12 +177,11 @@ test("adopt renames a hook-made task and its branch to the task's real name", ()
 
 test("adopt keeps a plan the agent already wrote", () => {
   const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
-  const wt = run(["start", "rough", "--objective", "o", "--scope", "."], dir).task.path;
+  const wt = begin(dir, "rough", ".").task.path;
   const plan = path.join(dir, ".workbench", "tasks", "rough", "plan.md");
   fs.writeFileSync(plan, "# my plan\n");
-  run(["adopt", "--objective", "o2"], wt);
+  run(["adopt"], wt);
   assert.equal(fs.readFileSync(plan, "utf8"), "# my plan\n");
-  assert.equal(readTask(dir, "rough").objective, "o2");
 });
 
 test("adopt registers a worktree Claude Code made without the hook", () => {
@@ -188,7 +196,7 @@ test("adopt registers a worktree Claude Code made without the hook", () => {
   assert.equal(a.task.baseSha, git(dir, "rev-parse", "main"));
   assert.deepEqual(a.task.scope, ["."]);
   assert.ok(fs.existsSync(path.join(wt, "prepared")), "prepare hooks ran in place");
-  assert.match(run(["context"], wt), /placeholder: run adopt/);
+  assert.match(run(["context"], wt), /placeholder objective: write the type, objective and scope there, then run sync/);
 });
 
 test("adopt leaves a pushed branch's name alone and refuses the primary checkout", () => {
@@ -215,7 +223,8 @@ test("a legacy task under .workbench/tasks/<name>/repo still resolves and lists"
 test("one task across repositories: same branch everywhere, and a concerted land pushes none until all pass", () => {
   const hub = prRepo("me/");
   const app = prRepo("me/");
-  const s = run(["start", "feat-x", "--objective", "x across repos", "--scope", "x.txt", "--repo", app.dir], hub.dir);
+  const s = run(["start", "feat-x", "--repo", app.dir], hub.dir);
+  frontMatter(hub.dir, "feat-x", { objective: "x across repos", scope: ["x.txt"] });
   const hubWt = s[hub.dir].task.path;
   const appWt = s[app.dir].task.path;
   assert.equal(git(hubWt, "branch", "--show-current"), "me/feat-x");
@@ -247,16 +256,19 @@ test("one task across repositories: same branch everywhere, and a concerted land
 test("adopt --repo starts the same task in a sibling repository", () => {
   const hub = repo({ mode: "local", branchPrefix: "me/", hooks: { check: [checkOk] } });
   const eng = repo({ mode: "local", branchPrefix: "me/", hooks: { check: [checkOk] } });
-  const wt = run(["start", "musing-booth-3ecebd", "--objective", "o", "--scope", "."], hub).task.path;
-  const a = run(["adopt", "seal-format", "--objective", "seal rows", "--repo", eng], wt);
+  const wt = begin(hub, "musing-booth-3ecebd", ".").task.path;
+  frontMatter(hub, "musing-booth-3ecebd", { type: "feat", objective: "seal rows", scope: ["."] });
+  const a = run(["adopt", "seal-format", "--repo", eng], wt);
   assert.equal(a[hub].task.name, "seal-format");
+  assert.equal(git(wt, "branch", "--show-current"), "feat/seal-format");
+  // The sibling starts from the same type and objective, so its branch is the same.
   assert.equal(a[eng].task.objective, "seal rows");
-  assert.equal(git(a[eng].task.path, "branch", "--show-current"), "me/seal-format");
+  assert.equal(git(a[eng].task.path, "branch", "--show-current"), "feat/seal-format");
 });
 
 test("pr mode land opens the PR from pr.md, then syncs only a changed pr.md", () => {
   const { dir, remote } = prRepo("me/");
-  const s = run(["start", "p1", "--objective", "p", "--scope", "p.txt"], dir);
+  const s = begin(dir, "p1", "p.txt");
   fs.writeFileSync(path.join(s.task.path, "p.txt"), "p\n");
   run(["check", "p1"], dir);
   passReview(dir, "p1");
@@ -285,7 +297,7 @@ test("pr mode land opens the PR from pr.md, then syncs only a changed pr.md", ()
 
 test("land --draft true opens a draft PR", () => {
   const { dir, remote } = prRepo("me/");
-  const s = run(["start", "d1", "--objective", "d", "--scope", "d.txt"], dir);
+  const s = begin(dir, "d1", "d.txt");
   fs.writeFileSync(path.join(s.task.path, "d.txt"), "d\n");
   run(["check", "d1"], dir);
   passReview(dir, "d1");
@@ -297,7 +309,7 @@ test("land --draft true opens a draft PR", () => {
 // Land a task with one file through to an open PR.
 function landed(prefix, name, file) {
   const r = prRepo(prefix);
-  const s = run(["start", name, "--objective", name, "--scope", "."], r.dir);
+  const s = begin(r.dir, name, ".");
   fs.writeFileSync(path.join(s.task.path, file), "1\n");
   run(["check", name], r.dir);
   passReview(r.dir, name);
@@ -343,4 +355,131 @@ test("sync inside a task pushes a changed pr.md to the open PR and nothing else"
   assert.equal(git(remote, "rev-parse", "me/s1"), tip);
   // From the primary checkout sync only reports drift.
   assert.equal(run(["sync"], path.dirname(path.dirname(path.dirname(wt)))).prAction, undefined);
+});
+
+// The task's data lives in its plan.md front matter.
+function frontMatter(dir, name, data) {
+  const f = path.join(dir, ".workbench", "tasks", name, "plan.md");
+  const body = fs.readFileSync(f, "utf8").replace(/^---\n[\s\S]*?\n---\n/, "");
+  const lines = Object.entries(data).flatMap(([k, v]) => (Array.isArray(v) ? [`${k}:`, ...v.map((x) => `  - ${x}`)] : [`${k}: ${v}`]));
+  fs.writeFileSync(f, `---\n${lines.join("\n")}\n---\n${body}`);
+}
+
+test("start writes the task's data as plan.md front matter, on the policy's prefix until a type is set", () => {
+  const dir = repo({ mode: "local", branchPrefix: "team/", hooks: { check: [checkOk] } });
+  const s = run(["start", "profiles"], dir);
+  assert.equal(s.task.branch, "team/profiles");
+  const plan = fs.readFileSync(path.join(dir, ".workbench", "tasks", "profiles", "plan.md"), "utf8");
+  assert.match(plan, /^---\ntype: \nobjective: .+\nscope:\n {2}- \.\n---\n/);
+});
+
+test("sync applies the front matter: an unpushed branch becomes <type>/<name>, and the task record follows", () => {
+  const dir = repo({ mode: "local", branchPrefix: "team/", hooks: { check: [checkOk] } });
+  const wt = run(["start", "profiles"], dir).task.path;
+  frontMatter(dir, "profiles", { type: "feat", objective: "pick a dev profile: staging or local", scope: ["platform/dev", "Makefile"] });
+  const out = run(["sync"], wt);
+  assert.equal(out.branch, "feat/profiles");
+  assert.equal(git(wt, "branch", "--show-current"), "feat/profiles");
+  const t = readTask(dir, "profiles");
+  assert.equal(t.type, "feat");
+  assert.equal(t.objective, "pick a dev profile: staging or local");
+  assert.deepEqual(t.scope, ["platform/dev", "Makefile"]);
+});
+
+test("without a type or a policy prefix the branch is claude/<name>", () => {
+  const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
+  assert.equal(run(["start", "notes"], dir).task.branch, "claude/notes");
+});
+
+test("a type outside Conventional Commits fails sync, naming the allowed ones", () => {
+  const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
+  const wt = run(["start", "x"], dir).task.path;
+  frontMatter(dir, "x", { type: "feature", objective: "o", scope: ["."] });
+  assert.throws(() => run(["sync"], wt), /type in plan\.md: one of feat, fix, docs, chore/);
+});
+
+test("check reads the scope from plan.md without a sync", () => {
+  const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
+  const wt = run(["start", "scoped"], dir).task.path;
+  frontMatter(dir, "scoped", { type: "fix", objective: "o", scope: ["docs"] });
+  fs.writeFileSync(path.join(wt, "outside.txt"), "o\n");
+  assert.deepEqual(run(["check", "scoped"], dir).receipt.outOfScope, ["outside.txt"]);
+});
+
+test("a pushed branch keeps its name when the type changes, and sync says so", () => {
+  const { dir } = prRepo("team/");
+  const wt = run(["start", "kept"], dir).task.path;
+  frontMatter(dir, "kept", { objective: "o", scope: ["k.txt"] });
+  fs.writeFileSync(path.join(wt, "k.txt"), "k\n");
+  run(["check", "kept"], dir);
+  passReview(dir, "kept");
+  writePr(dir, "kept");
+  run(["land", "kept", "--message", "fix: k"], dir);
+  frontMatter(dir, "kept", { type: "fix", objective: "o", scope: ["k.txt"] });
+  const out = run(["sync"], wt);
+  assert.equal(git(wt, "branch", "--show-current"), "team/kept");
+  assert.match(out.note, /pushed.*keeps its name/);
+});
+
+test("land pushes on the type's branch", () => {
+  const { dir, remote } = prRepo("team/");
+  const wt = run(["start", "typed"], dir).task.path;
+  frontMatter(dir, "typed", { type: "feat", objective: "o", scope: ["t.txt"] });
+  fs.writeFileSync(path.join(wt, "t.txt"), "t\n");
+  run(["check", "typed"], dir);
+  passReview(dir, "typed");
+  writePr(dir, "typed");
+  assert.equal(run(["land", "typed", "--message", "feat: t"], dir).branch, "feat/typed");
+  assert.ok(git(remote, "branch", "--list", "feat/typed"));
+});
+
+test("sync --repo refuses repositories whose plans name different types", () => {
+  const hub = repo({ mode: "local", hooks: { check: [checkOk] } });
+  const app = repo({ mode: "local", hooks: { check: [checkOk] } });
+  const s = run(["start", "both", "--repo", app], hub);
+  frontMatter(hub, "both", { type: "docs", objective: "o", scope: ["."] });
+  frontMatter(app, "both", { type: "feat", objective: "o", scope: ["."] });
+  assert.throws(() => run(["sync", "--repo", app], s[hub].task.path), /one type across repositories: docs here, feat in /);
+  assert.equal(git(s[hub].task.path, "branch", "--show-current"), "claude/both");
+});
+
+test("the dropped flags point at plan.md", () => {
+  const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
+  assert.throws(() => run(["start", "x", "--objective", "o"], dir), /--objective is gone: write type, objective and scope in the task's plan\.md front matter/);
+});
+
+test("land force-pushes a rewritten PR branch no one else has pushed to, with a lease on its last push", () => {
+  const { dir, remote } = prRepo("team/");
+  const wt = run(["start", "amend"], dir).task.path;
+  frontMatter(dir, "amend", { type: "fix", objective: "o", scope: ["a2.txt"] });
+  fs.writeFileSync(path.join(wt, "a2.txt"), "1\n");
+  run(["check", "amend"], dir);
+  passReview(dir, "amend");
+  writePr(dir, "amend");
+  run(["land", "amend", "--message", "fix: one"], dir);
+  git(wt, "commit", "-q", "--amend", "-m", "fix: reworded");
+  const l = run(["land", "amend", "--message", "fix: reworded"], dir);
+  assert.equal(l.state, "pushed");
+  assert.equal(git(remote, "rev-parse", "fix/amend"), git(wt, "rev-parse", "HEAD"));
+});
+
+test("sync leaves an earlier version's task alone: a plan without front matter renames nothing", () => {
+  const dir = repo({ mode: "local", branchPrefix: "team/", hooks: { check: [checkOk] } });
+  const wt = run(["start", "older"], dir).task.path;
+  git(wt, "branch", "-m", "team/older", "me/older");
+  const t = readTask(dir, "older");
+  fs.writeFileSync(taskFile(dir, "older"), JSON.stringify({ ...t, branch: "me/older" }));
+  fs.writeFileSync(path.join(dir, ".workbench", "tasks", "older", "plan.md"), "# older\n\n## Objective\n\nan earlier plan\n");
+  run(["sync"], wt);
+  assert.equal(git(wt, "branch", "--show-current"), "me/older");
+});
+
+test("a branch on the remote counts as pushed even without an upstream", () => {
+  const { dir } = prRepo("team/");
+  const wt = run(["start", "manual"], dir).task.path;
+  git(wt, "push", "-q", "origin", "team/manual"); // pushed by hand: no -u, no land
+  git(wt, "fetch", "-q", "origin");
+  frontMatter(dir, "manual", { type: "feat", objective: "o", scope: ["."] });
+  assert.match(run(["sync"], wt).note, /pushed.*keeps its name/);
+  assert.equal(git(wt, "branch", "--show-current"), "team/manual");
 });

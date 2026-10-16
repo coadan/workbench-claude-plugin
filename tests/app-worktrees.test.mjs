@@ -51,13 +51,14 @@ test("session start in an app worktree asks for adopt before the first push", ()
   const out = wb(wt, "context");
   assert.match(out, /branch claude\/gracious-edison-31da16\) is not a Workbench task yet/);
   assert.match(out, /always before the first push, run adopt/);
-  assert.match(out, /becomes me\/<name>/);
+  assert.match(out, /run adopt <name> \(the feature's name, the same in every repository\)/);
+  assert.match(out, /becomes <type>\/<name> \(without a type, me\/<name>\)/);
 });
 
 test("an adopted app worktree goes through check, review and land on the policy's branch", () => {
   const { dir, remote } = prRepo();
   const wt = appWorktree(dir, "gracious-edison-31da16");
-  const a = JSON.parse(wb(wt, "adopt", "tax-returns", "--objective", "file returns", "--scope", "t.txt"));
+  const a = JSON.parse(wb(wt, "adopt", "tax-returns"));
   assert.equal(a.renamedFrom, "claude/gracious-edison-31da16");
   assert.equal(a.task.path, wt);
   fs.writeFileSync(path.join(wt, "t.txt"), "t\n");
@@ -73,7 +74,7 @@ test("an adopted app worktree goes through check, review and land on the policy'
 test("a task whose worktree Claude Code removed is flagged, and abandon or land --merged closes it", () => {
   const { dir, remote } = prRepo();
   const wt = appWorktree(dir, "bold-turing-1a2b3c");
-  wb(wt, "adopt", "gone-one", "--objective", "o", "--scope", "g.txt");
+  wb(wt, "adopt", "gone-one");
   fs.writeFileSync(path.join(wt, "g.txt"), "g\n");
   wb(wt, "check");
   const review = path.join(dir, ".workbench", "tasks", "gone-one", "review.md");
@@ -100,7 +101,7 @@ test("a task whose worktree Claude Code removed is flagged, and abandon or land 
 test("abandon closes a task whose worktree is already gone", () => {
   const { dir } = prRepo();
   const wt = appWorktree(dir, "quiet-hopper-9f8e7d");
-  wb(wt, "adopt", "dropped", "--objective", "o", "--scope", ".");
+  wb(wt, "adopt", "dropped");
   git(dir, "worktree", "remove", wt);
   assert.equal(JSON.parse(wb(dir, "abandon", "dropped")).state, "abandoned");
   assert.equal(readTask(dir, "dropped").state, "abandoned");
