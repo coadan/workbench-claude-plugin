@@ -4,12 +4,20 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { install, read as forgeState } from "./fake-gh.mjs";
 
 // Worktrees Claude Code makes itself (the desktop app: .claude/worktrees/<random> on
 // claude/<random>), driven through the CLI as a session would.
 const CLI = path.resolve("scripts/workbench.mjs");
 const git = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
 const wb = (cwd, ...a) => execFileSync("node", [CLI, ...a], { cwd, encoding: "utf8" });
+install();
+
+// The PR source land reads in pr mode.
+function writePr(dir, name, title = `feat: ${name}`, body = "What and why.\n") {
+  fs.writeFileSync(path.join(dir, ".workbench", "tasks", name, "pr.md"), `# ${title}\n\n${body}`);
+}
+
 const checkOk = { name: "ok", command: ["true"] };
 
 function prRepo() {
@@ -56,6 +64,7 @@ test("an adopted app worktree goes through check, review and land on the policy'
   assert.equal(JSON.parse(wb(wt, "check")).receipt.passed, true);
   const review = path.join(dir, ".workbench", "tasks", "tax-returns", "review.md");
   fs.writeFileSync(review, fs.readFileSync(review, "utf8").replace("Result: pending", "Result: pass"));
+  writePr(dir, "tax-returns");
   assert.equal(JSON.parse(wb(wt, "land", "--message", "feat: t")).state, "pushed");
   assert.ok(git(remote, "branch", "--list", "me/tax-returns"));
   assert.equal(git(remote, "branch", "--list", "claude/*"), "");
@@ -69,6 +78,7 @@ test("a task whose worktree Claude Code removed is flagged, and abandon or land 
   wb(wt, "check");
   const review = path.join(dir, ".workbench", "tasks", "gone-one", "review.md");
   fs.writeFileSync(review, fs.readFileSync(review, "utf8").replace("Result: pending", "Result: pass"));
+  writePr(dir, "gone-one");
   wb(wt, "land", "--message", "feat: g");
   // The app archives the session and removes its worktree; nothing tells the workbench.
   git(dir, "worktree", "remove", wt);

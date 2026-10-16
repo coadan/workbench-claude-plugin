@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { install, read as forgeState } from "./fake-gh.mjs";
 import { run } from "../scripts/workbench.mjs";
 
 const git = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
@@ -29,6 +30,13 @@ function prRepo(prefix = "docs/") {
   git(dir, "push", "-q", "origin", "main");
   fs.writeFileSync(path.join(dir, ".git", "workbench.json"), JSON.stringify({ mode: "pr", branchPrefix: prefix, hooks: { check: [checkOk] } }));
   return { dir, remote };
+}
+
+install();
+
+// The PR source land reads in pr mode.
+function writePr(dir, name, title = `feat: ${name}`, body = "What and why.\n") {
+  fs.writeFileSync(path.join(dir, ".workbench", "tasks", name, "pr.md"), `# ${title}\n\n${body}`);
 }
 
 const checkOk = { name: "ok", command: ["node", "-e", "process.exit(0)"] };
@@ -98,6 +106,7 @@ test("pr mode pushes only the task branch; land --merged closes after a squash o
   fs.writeFileSync(path.join(s.task.path, "z.txt"), "z\n");
   run(["check", "t4"], dir);
   passReview(dir, "t4");
+  writePr(dir, "t4");
   const l = run(["land", "t4", "--message", "docs: z"], dir);
   assert.equal(l.state, "pushed");
   assert.equal(readTask(dir, "t4").pushed, l.head);
@@ -123,6 +132,7 @@ test("land --merged refuses a merge whose patch differs from the PR branch", () 
   fs.writeFileSync(path.join(s.task.path, "z.txt"), "z\n");
   run(["check", "t6"], dir);
   passReview(dir, "t6");
+  writePr(dir, "t6");
   run(["land", "t6", "--message", "docs: z"], dir);
   const other = forge(remote);
   fs.writeFileSync(path.join(other, "z.txt"), "something else\n");
@@ -220,10 +230,16 @@ test("one task across repositories: same branch everywhere, and a concerted land
   assert.throws(() => run(["land", "--message", "feat: x", "--repo", app.dir], hubWt), /Result: pass/);
   assert.equal(git(hub.remote, "branch", "--list", "me/feat-x"), "");
   passReview(app.dir, "feat-x");
+  writePr(hub.dir, "feat-x");
   const l = run(["land", "--message", "feat: x", "--repo", app.dir], hubWt);
   assert.equal(l[hub.dir].state, "pushed");
   assert.equal(l[app.dir].state, "pushed");
   assert.ok(git(app.remote, "branch", "--list", "me/feat-x"));
+  // Only the repository land ran in opens its PR; the sibling's session opens its own.
+  assert.equal(l[hub.dir].prAction, "created");
+  assert.equal(l[app.dir].pr, undefined);
+  const ours = Object.keys(forgeState().prs).filter((k) => k.startsWith(`${hub.remote}#`) || k.startsWith(`${app.remote}#`));
+  assert.deepEqual(ours, [`${hub.remote}#me/feat-x`]);
   const st = run(["status", "--repo", app.dir], hub.dir);
   assert.equal(st[app.dir][0].name, "feat-x");
 });
@@ -236,4 +252,95 @@ test("adopt --repo starts the same task in a sibling repository", () => {
   assert.equal(a[hub].task.name, "seal-format");
   assert.equal(a[eng].task.objective, "seal rows");
   assert.equal(git(a[eng].task.path, "branch", "--show-current"), "me/seal-format");
+});
+
+test("pr mode land opens the PR from pr.md, then syncs only a changed pr.md", () => {
+  const { dir, remote } = prRepo("me/");
+  const s = run(["start", "p1", "--objective", "p", "--scope", "p.txt"], dir);
+  fs.writeFileSync(path.join(s.task.path, "p.txt"), "p\n");
+  run(["check", "p1"], dir);
+  passReview(dir, "p1");
+  // No pr.md: refused before anything is committed or pushed.
+  assert.throws(() => run(["land", "p1", "--message", "feat: p"], dir), /pr\.md first/);
+  assert.equal(git(remote, "branch", "--list", "me/p1"), "");
+  assert.notEqual(git(s.task.path, "status", "--porcelain"), "");
+  fs.writeFileSync(path.join(dir, ".workbench", "tasks", "p1", "pr.md"), "# \n\nbody\n");
+  assert.throws(() => run(["land", "p1", "--message", "feat: p"], dir), /needs "# <PR title>"/);
+  writePr(dir, "p1", "feat(p): add p PROJ-1", "## The technical spec\n\np.txt holds p.\n");
+  const first = run(["land", "p1", "--message", "feat: p"], dir);
+  assert.equal(first.prAction, "created");
+  const pr = forgeState().prs[`${remote}#me/p1`];
+  assert.deepEqual([pr.title, pr.body, pr.base, pr.draft], ["feat(p): add p PROJ-1", "## The technical spec\n\np.txt holds p.\n", "main", false]);
+  assert.equal(first.pr, pr.url);
+  // Unchanged pr.md: the PR is left alone, so edits made on the forge survive.
+  const edits = () => forgeState().calls.filter((c) => c[1] === "edit").length;
+  assert.equal(run(["land", "p1", "--message", "feat: p"], dir).prAction, "unchanged");
+  assert.equal(edits(), 0);
+  // A changed pr.md updates the open PR's title and description.
+  writePr(dir, "p1", "feat(p): add p and q PROJ-1", "Now q too.\n");
+  assert.equal(run(["land", "p1", "--message", "feat: p"], dir).prAction, "updated");
+  assert.equal(edits(), 1);
+  assert.equal(forgeState().prs[`${remote}#me/p1`].title, "feat(p): add p and q PROJ-1");
+});
+
+test("land --draft true opens a draft PR", () => {
+  const { dir, remote } = prRepo("me/");
+  const s = run(["start", "d1", "--objective", "d", "--scope", "d.txt"], dir);
+  fs.writeFileSync(path.join(s.task.path, "d.txt"), "d\n");
+  run(["check", "d1"], dir);
+  passReview(dir, "d1");
+  writePr(dir, "d1");
+  run(["land", "d1", "--message", "feat: d", "--draft", "true"], dir);
+  assert.equal(forgeState().prs[`${remote}#me/d1`].draft, true);
+});
+
+// Land a task with one file through to an open PR.
+function landed(prefix, name, file) {
+  const r = prRepo(prefix);
+  const s = run(["start", name, "--objective", name, "--scope", "."], r.dir);
+  fs.writeFileSync(path.join(s.task.path, file), "1\n");
+  run(["check", name], r.dir);
+  passReview(r.dir, name);
+  writePr(r.dir, name);
+  run(["land", name, "--message", `feat: ${name}`], r.dir);
+  return { ...r, wt: s.task.path };
+}
+
+test("a review round: a suggestion committed on the forge is merged in and re-gated before the next push", () => {
+  const { dir, remote, wt } = landed("me/", "r1", "r.txt");
+  // A reviewer commits a suggestion on the PR branch.
+  const other = forge(remote);
+  git(other, "checkout", "-q", "me/r1");
+  fs.writeFileSync(path.join(other, "suggested.txt"), "s\n");
+  git(other, "add", ".");
+  git(other, "commit", "-qm", "suggestion from review");
+  git(other, "push", "-q", "origin", "me/r1");
+  // The author addresses another comment locally and lands again.
+  fs.writeFileSync(path.join(wt, "r.txt"), "2\n");
+  run(["check", "r1"], dir);
+  passReview(dir, "r1");
+  const moved = run(["land", "r1", "--message", "fix: address review"], dir);
+  assert.equal(moved.state, "branch-moved");
+  assert.ok(fs.existsSync(path.join(wt, "suggested.txt")));
+  assert.throws(() => run(["land", "r1", "--message", "fix: address review"], dir), /tree changed|base changed/);
+  run(["check", "r1"], dir);
+  passReview(dir, "r1");
+  const again = run(["land", "r1", "--message", "fix: address review"], dir);
+  assert.equal(again.state, "pushed");
+  assert.equal(again.prAction, "unchanged");
+  assert.equal(git(remote, "rev-parse", "me/r1"), git(wt, "rev-parse", "HEAD"));
+  assert.equal(git(remote, "show", "me/r1:r.txt"), "2");
+});
+
+test("sync inside a task pushes a changed pr.md to the open PR and nothing else", () => {
+  const { remote, wt } = landed("me/", "s1", "s.txt");
+  const tip = git(remote, "rev-parse", "me/s1");
+  assert.equal(run(["sync"], wt).prAction, "unchanged");
+  writePr(path.dirname(path.dirname(path.dirname(wt))), "s1", "feat: s1, retitled after review", "Reworded.\n");
+  const r = run(["sync"], wt);
+  assert.equal(r.prAction, "updated");
+  assert.equal(forgeState().prs[`${remote}#me/s1`].title, "feat: s1, retitled after review");
+  assert.equal(git(remote, "rev-parse", "me/s1"), tip);
+  // From the primary checkout sync only reports drift.
+  assert.equal(run(["sync"], path.dirname(path.dirname(path.dirname(wt)))).prAction, undefined);
 });

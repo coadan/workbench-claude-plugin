@@ -6,12 +6,15 @@
 //
 // Usage: node workbench.mjs <command> [args]   (--repo <path> repeats a command in a sibling repo)
 //   inspect                         show the resolved configuration
-//   sync                            fetch the base (non-local modes) and report drift
+//   sync                            fetch the base (non-local modes) and report drift;
+//                                   in a task with an open PR, sync a changed pr.md to it
 //   status                          list tasks and their state
 //   start <name> --objective <text> --scope <path> [--scope <path>...] [--base <ref>]
 //   adopt [name] [--objective <text>] [--scope <path>...]   make the current worktree task <name>
 //   check [name]                    run registered checks, write the receipt
-//   land [name] --message <text>    commit, verify receipt + review, deliver by mode
+//   land [name] --message <text> [--draft true]
+//                                   commit, verify receipt + review, deliver by mode
+//                                   (pr: push, then open or update the PR from the task's pr.md)
 //   land [name] --merged <sha>      after a PR merged: confirm and clean up
 //   abandon <name>                  remove a task's clean worktree, keep its evidence
 //   context                         short context for hooks (silent when unconfigured)
@@ -20,6 +23,7 @@
 // .git/workbench.json (this clone only; never committed). The repository file wins.
 
 import { execFileSync, spawnSync } from "node:child_process";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -266,14 +270,24 @@ function cmdInspect(cwd) {
   return { root, configured: !!cfg, config: cfg };
 }
 
-function cmdSync(ctx) {
+// Report drift from the base. Inside a pr-mode task with an open PR, also bring the PR's
+// title and description in line with a changed pr.md (no push: code goes up through land).
+function cmdSync(ctx, task) {
   fetchBase(ctx);
   const ref = baseRef(ctx);
   const head = git(ctx.root, "rev-parse", "HEAD");
   const base = git(ctx.root, "rev-parse", ref);
   const counts = tryGit(ctx.root, "rev-list", "--left-right", "--count", `HEAD...${ref}`).out.split(/\s+/);
   const recent = git(ctx.root, "log", "--oneline", "-8", ref);
-  return { base: ref, baseSha: base, primaryHead: head, ahead: Number(counts[0] || 0), behind: Number(counts[1] || 0), recent };
+  const out = { base: ref, baseSha: base, primaryHead: head, ahead: Number(counts[0] || 0), behind: Number(counts[1] || 0), recent };
+  if (!task || ctx.cfg.mode !== "pr" || !fs.existsSync(path.join(taskDir(ctx, task.name), "pr.md"))) return out;
+  const open = openPrFor(task);
+  if (!open) return { ...out, task: task.name, pr: null, note: "no open PR for this task; land opens it" };
+  return withLock(ctx, () => {
+    const pr = updatePr(task, open, readPrMd(ctx, task));
+    writeTask(ctx, task);
+    return { ...out, task: task.name, pr: pr.url, prAction: pr.action };
+  });
 }
 
 function cmdStatus(ctx) {
@@ -440,15 +454,34 @@ function integrateBase(ctx, task) {
   return true;
 }
 
+// Bring commits pushed to the task branch from elsewhere into the worktree (a review
+// suggestion committed on the forge, Auto-fix in another session). Returns true when it did.
+function integrateRemoteBranch(ctx, task) {
+  if (ctx.cfg.mode !== "pr" || !task.pushed) return false;
+  if (!tryGit(task.path, "fetch", "--quiet", ctx.cfg.remote, task.branch).ok) return false; // not on the remote (yet)
+  const tip = git(task.path, "rev-parse", "FETCH_HEAD");
+  if (tryGit(task.path, "merge-base", "--is-ancestor", tip, "HEAD").ok) return false;
+  const r = tryGit(task.path, "merge", "--no-edit", tip);
+  if (!r.ok) fail(`merging ${ctx.cfg.remote}/${task.branch} failed; resolve in ${task.path} and re-run: ${r.err || r.out}`);
+  return true;
+}
+
 function cmdLand(ctx, task, flags) {
   return withLock(ctx, () => {
     if (flags.merged) return closeAfterMerge(ctx, task, flags.merged);
     if (!flags.message) fail("--message is required");
     gate(ctx, task);
+    // In pr mode land ends at an open PR whose title and description come from pr.md.
+    const prMd = ctx.cfg.mode === "pr" && !flags.noPr ? readPrMd(ctx, task) : null;
     if (tryGit(task.path, "status", "--porcelain").out) {
       git(task.path, "add", "-A");
       const c = tryGit(task.path, "commit", "-m", flags.message);
       if (!c.ok) fail(`commit failed (hooks are never bypassed): ${c.err || c.out}`);
+    }
+    if (integrateRemoteBranch(ctx, task)) {
+      task.state = "branch-moved";
+      writeTask(ctx, task);
+      return { state: task.state, note: `${ctx.cfg.remote}/${task.branch} had commits this worktree lacked (review suggestions, or fixes pushed from elsewhere); they were merged in. Run check and review again, then land` };
     }
     if (integrateBase(ctx, task)) {
       task.state = "base-moved";
@@ -472,13 +505,67 @@ function cmdLand(ctx, task, flags) {
     task.state = "pushed";
     task.pushed = head;
     writeTask(ctx, task);
+    const out = { state: task.state, branch: task.branch, head };
+    if (flags.noPr) return { ...out, note: "pushed; run land in this repository's own session to open its PR there" };
+    const pr = syncPr(ctx, task, prMd, flags);
+    writeTask(ctx, task);
     return {
-      state: task.state,
-      branch: task.branch,
-      head,
-      note: "open the PR with the forge CLI from the session that owns this worktree; the app binds it and tracks review comments and CI from there. Merging needs the repository's own approval",
+      ...out,
+      pr: pr.url,
+      prAction: pr.action,
+      note: pr.action === "created"
+        ? "bind this PR to the session with the app's bind_pr and this URL: the app does not see a PR opened inside land. It then tracks review comments and CI. Merging needs the repository's own approval"
+        : "pushed to the open PR. Merging needs the repository's own approval",
     };
   });
+}
+
+// The forge CLI (gh), overridable for tests.
+function forge(cwd, ...args) {
+  const r = spawnSync(process.env.WORKBENCH_GH || "gh", args, { cwd, encoding: "utf8" });
+  return { ok: r.status === 0, out: (r.stdout || "").trim(), err: (r.stderr || String(r.error || "")).trim() };
+}
+
+// pr.md beside plan.md: "# <title>" on the first line, the PR description below it.
+function readPrMd(ctx, task) {
+  const file = path.join(taskDir(ctx, task.name), "pr.md");
+  if (!fs.existsSync(file)) fail(`write ${file} first: "# <PR title>" on the first line, then the PR description`);
+  const text = fs.readFileSync(file, "utf8");
+  const m = text.match(/^# (.+)\n([\s\S]*)$/);
+  if (!m || !m[1].trim() || !m[2].trim()) fail(`${file} needs "# <PR title>" on its first line and a description below it`);
+  return { title: m[1].trim(), body: m[2].trim() + "\n", hash: crypto.createHash("sha256").update(text).digest("hex") };
+}
+
+// Open the task's PR from this session, so the app makes it this session's primary PR
+// (Auto-fix watches only that one), or bring an open PR's title and description in line
+// with pr.md when pr.md changed since the last sync; edits made on the forge survive
+// until then.
+function syncPr(ctx, task, prMd, flags) {
+  const open = openPrFor(task);
+  if (open) return updatePr(task, open, prMd);
+  const args = ["pr", "create", "--base", ctx.cfg.branch, "--head", task.branch, "--title", prMd.title, "--body", prMd.body];
+  if (flags.draft === "true") args.push("--draft");
+  const c = forge(task.path, ...args);
+  if (!c.ok) fail(`the branch is pushed, but opening its PR failed (re-run land to retry): ${c.err || c.out}`);
+  task.pr = c.out.split("\n").pop();
+  task.prSynced = prMd.hash;
+  return { url: task.pr, action: "created" };
+}
+
+function openPrFor(task) {
+  const v = forge(task.path, "pr", "view", task.branch, "--json", "url,state");
+  if (!v.ok) return null;
+  const pr = JSON.parse(v.out);
+  return pr.state === "OPEN" ? pr.url : null;
+}
+
+function updatePr(task, url, prMd) {
+  task.pr = url;
+  if (task.prSynced === prMd.hash) return { url, action: "unchanged" };
+  const e = forge(task.path, "pr", "edit", url, "--title", prMd.title, "--body", prMd.body);
+  if (!e.ok) fail(`updating the PR from pr.md failed (re-run to retry): ${e.err || e.out}`);
+  task.prSynced = prMd.hash;
+  return { url, action: "updated" };
 }
 
 function closeAfterMerge(ctx, task, sha) {
@@ -627,7 +714,7 @@ export function run(argv, cwd = process.cwd()) {
     const name = named();
     return acrossRepos(cwd, flags.repo, (dir, here) => {
       const ctx = ctxFor(dir);
-      return fn(ctx, resolveTask(ctx, name, here ? cwd : dir));
+      return fn(ctx, resolveTask(ctx, name, here ? cwd : dir), here);
     });
   };
   switch (cmd) {
@@ -636,7 +723,10 @@ export function run(argv, cwd = process.cwd()) {
     case "context":
       return cmdContext(cwd);
     case "sync":
-      return acrossRepos(cwd, flags.repo, (dir) => cmdSync(ctxFor(dir)));
+      return acrossRepos(cwd, flags.repo, (dir, here) => {
+        const ctx = ctxFor(dir);
+        return cmdSync(ctx, here ? taskAt(ctx, cwd) : null);
+      });
     case "status":
       return acrossRepos(cwd, flags.repo, (dir) => cmdStatus(ctxFor(dir)));
     case "start": {
@@ -655,13 +745,15 @@ export function run(argv, cwd = process.cwd()) {
     case "land": {
       // A concerted push: every repository's gate passes before any of them commits or pushes.
       if (flags.repo.length && !flags.merged) each((ctx, task) => gate(ctx, task));
-      return each((ctx, task) => cmdLand(ctx, task, flags));
+      // Only the repository it runs in opens its PR here; each sibling opens its own from its session.
+      return each((ctx, task, here) => cmdLand(ctx, task, here ? flags : { ...flags, noPr: true }));
     }
     case "abandon":
       return each(cmdAbandon);
     default: {
       const src = fs.readFileSync(new URL(import.meta.url), "utf8");
-      return src.split("\n").slice(1, 19).map((l) => l.replace(/^\/\/ ?/, "")).join("\n");
+      const lines = src.split("\n").slice(1);
+      return lines.slice(0, lines.findIndex((l) => !l.startsWith("//"))).map((l) => l.replace(/^\/\/ ?/, "")).join("\n");
     }
   }
 }
