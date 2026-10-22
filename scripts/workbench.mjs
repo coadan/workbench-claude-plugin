@@ -661,12 +661,25 @@ function updatePr(task, url, prMd) {
   return { url, action: "updated" };
 }
 
+// The PR's last state: review and CI fixes may have been pushed after land, by hand or from elsewhere. It is the
+// remote branch while that exists; a forge that deletes the branch on merge still names the PR's head commit.
+function prHead(ctx, task) {
+  if (ctx.cfg.mode !== "pr") return null;
+  if (tryGit(ctx.root, "fetch", "--quiet", ctx.cfg.remote, task.branch).ok) return git(ctx.root, "rev-parse", "FETCH_HEAD");
+  const v = forge(ctx.root, "pr", "view", task.pr || task.branch, "--json", "headRefOid");
+  const head = v.ok ? JSON.parse(v.out).headRefOid : null;
+  if (!head) return null;
+  // The forge keeps the head reachable (GitHub under refs/pull), so a commit pushed from elsewhere can be fetched.
+  if (!tryGit(ctx.root, "cat-file", "-e", `${head}^{commit}`).ok && !tryGit(ctx.root, "fetch", "--quiet", ctx.cfg.remote, head).ok) {
+    fail(`the PR's head ${head} is not in this clone and fetching it from ${ctx.cfg.remote} failed; fetch it, then re-run`);
+  }
+  return head;
+}
+
 function closeAfterMerge(ctx, task, sha) {
   fetchBase(ctx);
   if (!tryGit(ctx.root, "merge-base", "--is-ancestor", sha, task.base).ok) fail(`${sha} is not on ${task.base}`);
-  // The PR's last state is the remote branch: review and CI fixes may have been pushed after land.
-  const remoteTip = ctx.cfg.mode === "pr" && tryGit(ctx.root, "fetch", "--quiet", ctx.cfg.remote, task.branch).ok;
-  const tip = remoteTip ? git(ctx.root, "rev-parse", "FETCH_HEAD") : task.pushed || git(task.path, "rev-parse", "HEAD");
+  const tip = prHead(ctx, task) || task.pushed || git(task.path, "rev-parse", "HEAD");
   const merged = tryGit(ctx.root, "merge-base", "--is-ancestor", tip, sha).ok;
   if (!merged) {
     // Squash or rebase merge: compare the patch, not the commits.

@@ -1,10 +1,10 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { install, read as forgeState } from "./fake-gh.mjs";
+import { install, merged, read as forgeState } from "./fake-gh.mjs";
 import { run } from "../scripts/workbench.mjs";
 
 const git = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
@@ -148,6 +148,67 @@ test("land --merged refuses a merge whose patch differs from the PR branch", () 
   git(other, "push", "-q", "origin", "main");
   assert.throws(() => run(["land", "t6", "--merged", git(other, "rev-parse", "HEAD")], dir), /patch differs/);
   assert.ok(fs.existsSync(s.task.path));
+});
+
+// The forge squash-merges the PR on <branch> as it stands, deletes the branch (delete_branch_on_merge) and keeps
+// the PR's head under refs/pull, as GitHub does. Returns the merge commit.
+function squashAndDelete(remote, branch) {
+  const other = forge(remote);
+  const head = git(other, "rev-parse", `origin/${branch}`);
+  git(other, "merge", "-q", "--squash", `origin/${branch}`);
+  git(other, "commit", "-qm", `squash ${branch} (#1)`);
+  git(other, "push", "-q", "origin", "main", `${head}:refs/pull/1/head`);
+  git(other, "push", "-q", "origin", "--delete", branch);
+  merged(remote, branch, head);
+  return git(other, "rev-parse", "HEAD");
+}
+
+test("land --merged closes a PR whose branch was deleted on merge after a push land did not make", () => {
+  const { dir, remote, wt } = landed("docs/", "m1", "m.txt");
+  const pushed = readTask(dir, "m1").pushed;
+  // main moves; the author merges it into the PR branch to clear a conflict and pushes by hand.
+  const other = forge(remote);
+  fs.writeFileSync(path.join(other, "main.txt"), "main\n");
+  git(other, "add", ".");
+  git(other, "commit", "-qm", "chore: main moves");
+  git(other, "push", "-q", "origin", "main");
+  git(wt, "fetch", "-q", "origin", "main");
+  git(wt, "merge", "-q", "--no-edit", "origin/main");
+  fs.writeFileSync(path.join(wt, "m.txt"), "2\n");
+  git(wt, "commit", "-qam", "fix: review comment");
+  git(wt, "push", "-q", "origin", "docs/m1");
+  assert.equal(readTask(dir, "m1").pushed, pushed);
+  const sha = squashAndDelete(remote, "docs/m1");
+  const done = run(["land", "m1", "--merged", sha], dir);
+  assert.equal(done.state, "landed");
+  assert.equal(fs.existsSync(wt), false);
+});
+
+test("land --merged fetches a deleted PR branch's head that only the forge has", () => {
+  const { dir, remote, wt } = landed("docs/", "m2", "m.txt");
+  // Auto-fix pushes to the PR branch from another session; this clone never sees the commit.
+  const other = forge(remote);
+  git(other, "checkout", "-q", "docs/m2");
+  fs.writeFileSync(path.join(other, "m.txt"), "fixed\n");
+  git(other, "commit", "-qam", "fix: ci");
+  git(other, "push", "-q", "origin", "docs/m2");
+  const head = git(other, "rev-parse", "HEAD");
+  assert.notEqual(spawnSync("git", ["cat-file", "-e", head], { cwd: dir }).status, 0);
+  const sha = squashAndDelete(remote, "docs/m2");
+  assert.equal(run(["land", "m2", "--merged", sha], dir).state, "landed");
+  assert.equal(fs.existsSync(wt), false);
+});
+
+test("land --merged still refuses a differing patch when the PR branch was deleted", () => {
+  const { dir, remote, wt } = landed("docs/", "m3", "m.txt");
+  squashAndDelete(remote, "docs/m3");
+  const other = forge(remote);
+  fs.writeFileSync(path.join(other, "m.txt"), "something else\n");
+  git(other, "add", ".");
+  git(other, "commit", "-qm", "docs: unrelated");
+  git(other, "push", "-q", "origin", "main");
+  assert.throws(() => run(["land", "m3", "--merged", git(other, "rev-parse", "HEAD")], dir), /patch differs/);
+  assert.ok(fs.existsSync(wt));
 });
 
 test("context lists active tasks in a configured repository", () => {

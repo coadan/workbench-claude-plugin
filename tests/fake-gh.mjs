@@ -14,6 +14,13 @@ export function install() {
   process.env.FAKE_GH_STATE = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "fake-gh-")), "state.json");
 }
 
+// The forge merged the PR on <branch> at <head> and deleted the branch: the PR keeps its head commit.
+export function merged(remote, branch, head) {
+  const state = read();
+  Object.assign(state.prs[`${remote}#${branch}`], { state: "MERGED", headRefOid: head });
+  fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(state, null, 2));
+}
+
 export const read = () => (fs.existsSync(process.env.FAKE_GH_STATE) ? JSON.parse(fs.readFileSync(process.env.FAKE_GH_STATE, "utf8")) : { prs: {}, calls: [] });
 
 function main(argv) {
@@ -24,8 +31,8 @@ function main(argv) {
   const [, verb, target] = argv;
   let code = 0;
   if (verb === "view") {
-    const pr = state.prs[`${origin}#${target}`];
-    if (pr) console.log(JSON.stringify({ url: pr.url, state: pr.state }));
+    const pr = state.prs[`${origin}#${target}`] || Object.values(state.prs).find((p) => p.url === target);
+    if (pr) console.log(JSON.stringify({ url: pr.url, state: pr.state, headRefOid: pr.headRefOid }));
     else {
       console.error(`no pull requests found for branch "${target}"`);
       code = 1;
