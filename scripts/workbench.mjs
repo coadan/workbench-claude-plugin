@@ -17,7 +17,8 @@
 //                                   (pr: push, then open or update the PR from the task's pr.md)
 //   land [name] --merged <sha>      after a PR merged: confirm and clean up
 //   abandon <name>                  remove a task's clean worktree, keep its evidence
-//   context                         short context for hooks (silent when unconfigured)
+//   context [--hook <event>]        short context for hooks (silent when unconfigured); --hook prints it
+//                                   as the event's hookSpecificOutput.additionalContext JSON
 //
 // Configuration: .workbench.json at the repository root (shared), or
 // .git/workbench.json (this clone only; never committed). The repository file wins.
@@ -27,6 +28,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 class WorkbenchError extends Error {}
 const fail = (msg) => {
@@ -52,15 +54,29 @@ function primaryRoot(cwd) {
 }
 
 // A content hash of the working tree including uncommitted and untracked
-// files, computed in a scratch index so the real index is untouched.
+// files, computed in a scratch index so the real index is untouched. The
+// scratch index starts as a copy of the real one, whose stat data lets
+// add -A rehash only the files that changed; from HEAD it rehashes them all.
 function treeOf(cwd) {
   const idx = path.join(os.tmpdir(), `wb-index-${process.pid}-${Date.now()}`);
   const env = { ...process.env, GIT_INDEX_FILE: idx };
+  const hash = (seed) => {
+    fs.rmSync(idx, { force: true });
+    seed();
+    execFileSync("git", ["add", "-A"], { cwd, env, stdio: ["ignore", "ignore", "pipe"] });
+    return execFileSync("git", ["write-tree"], { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  };
+  const fromHead = () => {
+    if (tryGit(cwd, "rev-parse", "--verify", "HEAD").ok) execFileSync("git", ["read-tree", "HEAD"], { cwd, env });
+  };
   try {
-    const head = tryGit(cwd, "rev-parse", "--verify", "HEAD");
-    if (head.ok) execFileSync("git", ["read-tree", "HEAD"], { cwd, env });
-    execFileSync("git", ["add", "-A"], { cwd, env });
-    return execFileSync("git", ["write-tree"], { cwd, env, encoding: "utf8" }).trim();
+    const index = tryGit(cwd, "rev-parse", "--path-format=absolute", "--git-path", "index").out;
+    if (!index || !fs.existsSync(index)) return hash(fromHead);
+    try {
+      return hash(() => fs.copyFileSync(index, idx));
+    } catch {
+      return hash(fromHead); // an index the copy cannot stand in for (a split index, say)
+    }
   } finally {
     fs.rmSync(idx, { force: true });
   }
@@ -121,10 +137,29 @@ function excludeWorkbench(ctx) {
 
 // ---------------------------------------------------------------- lock
 
+// A lock is stale when the process it names has exited, however long a live holder takes. One with no pid
+// (its holder died between creating and writing it) is stale after ten minutes.
+function lockIsStale(file) {
+  let pid, mtime;
+  try {
+    pid = Number(fs.readFileSync(file, "utf8"));
+    mtime = fs.statSync(file).mtimeMs;
+  } catch {
+    return false; // already gone: opening it decides
+  }
+  if (!(pid > 0)) return Date.now() - mtime > 10 * 60 * 1000;
+  try {
+    process.kill(pid, 0);
+    return false;
+  } catch (e) {
+    return e.code === "ESRCH"; // EPERM: alive, under another user
+  }
+}
+
 function withLock(ctx, fn) {
   fs.mkdirSync(ctx.home, { recursive: true });
   const file = path.join(ctx.home, "operation.lock");
-  if (fs.existsSync(file) && Date.now() - fs.statSync(file).mtimeMs > 10 * 60 * 1000) fs.rmSync(file);
+  if (lockIsStale(file)) fs.rmSync(file, { force: true });
   let fd;
   try {
     fd = fs.openSync(file, "wx");
@@ -447,20 +482,22 @@ function cmdAdopt(ctx, name, cwd) {
     name = name || task?.name || taskName(path.basename(wt));
     checkName(name);
     const type = task ? withPlan(ctx, task).type : undefined;
-    if (task && task.name !== name) {
-      if (fs.existsSync(taskDir(ctx, name))) fail(`task ${name} already exists`);
-      fs.renameSync(taskDir(ctx, task.name), taskDir(ctx, name));
-      if ([PLACEHOLDER(task.name), LEGACY_PLACEHOLDER(task.name)].includes(task.objective)) task.objective = PLACEHOLDER(name);
-      task.name = name;
-    } else if (!task && fs.existsSync(taskDir(ctx, name))) fail(`task ${name} already exists for another worktree`);
+    // Every refusal comes before the first change, so a failed adopt leaves the task as it was.
+    if (task && task.name !== name && fs.existsSync(taskDir(ctx, name))) fail(`task ${name} already exists`);
+    if (!task && fs.existsSync(taskDir(ctx, name))) fail(`task ${name} already exists for another worktree`);
     const want = branchOf(ctx, name, type);
     const current = tryGit(wt, "branch", "--show-current").out;
     if (!current) fail(`${wt} has a detached HEAD; check out a branch first`);
     if (current !== want) {
       if (isPushed(ctx, task || {}, wt)) fail(`branch ${current} is pushed; it keeps its name (start a new task to get ${want})`);
       if (tryGit(ctx.root, "rev-parse", "--verify", `refs/heads/${want}`).ok) fail(`branch ${want} already exists`);
-      git(wt, "branch", "-m", current, want);
     }
+    if (task && task.name !== name) {
+      fs.renameSync(taskDir(ctx, task.name), taskDir(ctx, name));
+      if ([PLACEHOLDER(task.name), LEGACY_PLACEHOLDER(task.name)].includes(task.objective)) task.objective = PLACEHOLDER(name);
+      task.name = name;
+    }
+    if (current !== want) git(wt, "branch", "-m", current, want);
     if (task) {
       task.branch = want;
       writeTask(ctx, task);
@@ -550,56 +587,78 @@ function integrateRemoteBranch(ctx, task) {
 function cmdLand(ctx, task, flags) {
   return withLock(ctx, () => {
     if (flags.merged) return closeAfterMerge(ctx, task, flags.merged);
-    if (!flags.message) fail("--message is required");
-    applyPlan(ctx, task);
-    gate(ctx, task);
-    // In pr mode land ends at an open PR whose title and description come from pr.md.
-    const prMd = ctx.cfg.mode === "pr" && !flags.noPr ? readPrMd(ctx, task) : null;
-    if (tryGit(task.path, "status", "--porcelain").out) {
-      git(task.path, "add", "-A");
-      const c = tryGit(task.path, "commit", "-m", flags.message);
-      if (!c.ok) fail(`commit failed (hooks are never bypassed): ${c.err || c.out}`);
-    }
-    if (integrateRemoteBranch(ctx, task)) {
-      task.state = "branch-moved";
-      writeTask(ctx, task);
-      return { state: task.state, note: `${ctx.cfg.remote}/${task.branch} had commits this worktree lacked (review suggestions, or fixes pushed from elsewhere); they were merged in. Run check and review again, then land` };
-    }
-    if (integrateBase(ctx, task)) {
-      task.state = "base-moved";
-      writeTask(ctx, task);
-      return { state: task.state, note: `${task.base} moved and was integrated; run check and review again, then land` };
-    }
-    const head = git(task.path, "rev-parse", "HEAD");
-    if (ctx.cfg.mode === "local") {
-      const r = tryGit(ctx.root, "merge", "--ff-only", head);
-      if (!r.ok) fail(`fast-forward of ${ctx.cfg.branch} in the primary checkout failed: ${r.err}`);
-      return finish(ctx, task, head);
-    }
-    if (ctx.cfg.mode === "direct") {
-      const r = tryGit(task.path, "push", ctx.cfg.remote, `${head}:refs/heads/${ctx.cfg.branch}`);
-      if (!r.ok) fail(`push failed: ${r.err}`);
-      fetchBase(ctx);
-      return finish(ctx, task, head);
-    }
-    const r = tryGit(task.path, "push", "-u", ...leaseOf(ctx, task), ctx.cfg.remote, task.branch);
-    if (!r.ok) fail(`push of ${task.branch} failed: ${r.err}`);
-    task.state = "pushed";
-    task.pushed = head;
-    writeTask(ctx, task);
-    const out = { state: task.state, branch: task.branch, head };
-    if (flags.noPr) return { ...out, note: "pushed; run land in this repository's own session to open its PR there" };
-    const pr = syncPr(ctx, task, prMd, flags);
-    writeTask(ctx, task);
-    return {
-      ...out,
-      pr: pr.url,
-      prAction: pr.action,
-      note: pr.action === "created"
-        ? "bind this PR to the session with the app's bind_pr and this URL: the app does not see a PR opened inside land. It then tracks review comments and CI. Merging needs the repository's own approval"
-        : "pushed to the open PR. Merging needs the repository's own approval",
-    };
+    const ready = prepareLand(ctx, task, flags);
+    return ready.stop || deliver(ctx, task, flags, ready);
   });
+}
+
+// Everything land does before delivery: gate, commit, and bring in what moved. Returns { stop } when the task
+// needs check and review again, else the commit to deliver. Nothing leaves this clone here, so a concerted land
+// can prepare every repository before it pushes any.
+function prepareLand(ctx, task, flags) {
+  if (!flags.message) fail("--message is required");
+  applyPlan(ctx, task);
+  const receipt = gate(ctx, task);
+  if (ctx.cfg.mode === "local") {
+    const on = tryGit(ctx.root, "branch", "--show-current").out;
+    if (on !== ctx.cfg.branch) fail(`the primary checkout is on ${on || "a detached HEAD"}, not ${ctx.cfg.branch}; check out ${ctx.cfg.branch} there, then land`);
+  }
+  // In pr mode land ends at an open PR whose title and description come from pr.md.
+  const prMd = ctx.cfg.mode === "pr" && !flags.noPr ? readPrMd(ctx, task) : null;
+  if (tryGit(task.path, "status", "--porcelain").out) {
+    git(task.path, "add", "-A");
+    const c = tryGit(task.path, "commit", "-m", flags.message);
+    if (!c.ok) fail(`commit failed (hooks are never bypassed): ${c.err || c.out}`);
+  }
+  // A commit hook that rewrites files (a formatter) would deliver a tree no one checked or reviewed.
+  if (git(task.path, "rev-parse", "HEAD^{tree}") !== receipt.tree) {
+    task.state = "changed-by-hooks";
+    writeTask(ctx, task);
+    fail("the commit hooks changed the tree after check; the commit is kept in the worktree: run check and review again, then land");
+  }
+  if (integrateRemoteBranch(ctx, task)) {
+    task.state = "branch-moved";
+    writeTask(ctx, task);
+    return { stop: { state: task.state, note: `${ctx.cfg.remote}/${task.branch} had commits this worktree lacked (review suggestions, or fixes pushed from elsewhere); they were merged in. Run check and review again, then land` } };
+  }
+  if (integrateBase(ctx, task)) {
+    task.state = "base-moved";
+    writeTask(ctx, task);
+    return { stop: { state: task.state, note: `${task.base} moved and was integrated; run check and review again, then land` } };
+  }
+  return { head: git(task.path, "rev-parse", "HEAD"), prMd };
+}
+
+// Deliver a prepared commit by the policy's mode.
+function deliver(ctx, task, flags, { head, prMd }) {
+  if (ctx.cfg.mode === "local") {
+    const r = tryGit(ctx.root, "merge", "--ff-only", head);
+    if (!r.ok) fail(`fast-forward of ${ctx.cfg.branch} in the primary checkout failed: ${r.err}`);
+    return finish(ctx, task, head);
+  }
+  if (ctx.cfg.mode === "direct") {
+    const r = tryGit(task.path, "push", ctx.cfg.remote, `${head}:refs/heads/${ctx.cfg.branch}`);
+    if (!r.ok) fail(`push failed: ${r.err}`);
+    fetchBase(ctx);
+    return finish(ctx, task, head);
+  }
+  const r = tryGit(task.path, "push", "-u", ...leaseOf(ctx, task), ctx.cfg.remote, task.branch);
+  if (!r.ok) fail(`push of ${task.branch} failed: ${r.err}`);
+  task.state = "pushed";
+  task.pushed = head;
+  writeTask(ctx, task);
+  const out = { state: task.state, branch: task.branch, head };
+  if (flags.noPr) return { ...out, note: "pushed; run land in this repository's own session to open its PR there" };
+  const pr = syncPr(ctx, task, prMd, flags);
+  writeTask(ctx, task);
+  return {
+    ...out,
+    pr: pr.url,
+    prAction: pr.action,
+    note: pr.action === "created"
+      ? "bind this PR to the session with the app's bind_pr and this URL: the app does not see a PR opened inside land. It then tracks review comments and CI. Merging needs the repository's own approval"
+      : "pushed to the open PR. Merging needs the repository's own approval",
+  };
 }
 
 // A PR branch whose remote tip is still the commit land last pushed has had no one else's push, so it is ours to
@@ -682,13 +741,21 @@ function closeAfterMerge(ctx, task, sha) {
   const tip = prHead(ctx, task) || task.pushed || git(task.path, "rev-parse", "HEAD");
   const merged = tryGit(ctx.root, "merge-base", "--is-ancestor", tip, sha).ok;
   if (!merged) {
-    // Squash or rebase merge: compare the patch, not the commits.
+    // Squash or rebase merge: compare the patch, not the commits. A patch-id ignores line numbers, which shift when
+    // the base gained lines above the change before the merge.
     const from = tryGit(ctx.root, "merge-base", tip, `${sha}^`).out || task.baseSha;
-    const ours = tryGit(ctx.root, "diff", from, tip).out;
-    const theirs = tryGit(ctx.root, "diff", `${sha}^`, sha).out;
-    if (ours !== theirs) fail("the merged commit's patch differs from the pushed branch; investigate before closing");
+    if (patchId(ctx.root, from, tip) !== patchId(ctx.root, `${sha}^`, sha)) fail("the merged commit's patch differs from the pushed branch; investigate before closing");
   }
   return finish(ctx, task, sha);
+}
+
+// The patch-id of the diff from a to b, whitespace kept; empty for an empty diff.
+function patchId(cwd, a, b) {
+  const diff = spawnSync("git", ["diff", a, b], { cwd, encoding: "utf8", maxBuffer: 256 * 1024 * 1024 });
+  if (diff.status !== 0) fail(`git diff ${a} ${b} failed: ${(diff.stderr || "").trim()}`);
+  const id = spawnSync("git", ["patch-id", "--verbatim"], { cwd, input: diff.stdout, encoding: "utf8" });
+  if (id.status !== 0) fail(`git patch-id failed (it needs git 2.39 or later): ${(id.stderr || "").trim()}`);
+  return id.stdout.split(" ")[0].trim();
 }
 
 function finish(ctx, task, sha) {
@@ -795,7 +862,8 @@ function parse(argv) {
   const pos = [];
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a.startsWith("--")) {
+    if (a === "--help" || a === "-h") flags.help = true;
+    else if (a.startsWith("--")) {
       const k = a.slice(2);
       if (["objective", "scope", "type"].includes(k)) fail(`${a} is gone: write type, objective and scope in the task's plan.md front matter, then run sync`);
       const v = argv[i + 1];
@@ -832,11 +900,16 @@ export function run(argv, cwd = process.cwd()) {
       return fn(ctx, resolveTask(ctx, name, here ? cwd : dir), here);
     });
   };
+  if (!cmd || cmd === "help" || flags.help) return usage();
   switch (cmd) {
     case "inspect":
       return cmdInspect(cwd);
-    case "context":
-      return cmdContext(cwd);
+    case "context": {
+      // Plain stdout is context for SessionStart; other events, such as SubagentStart, take it as additionalContext.
+      const text = cmdContext(cwd);
+      if (!flags.hook || !text) return text;
+      return JSON.stringify({ hookSpecificOutput: { hookEventName: flags.hook, additionalContext: text } });
+    }
     case "sync": {
       const here = args[0] ? readTask(ctxFor(cwd), args[0]) : taskAt(ctxFor(cwd), cwd);
       // A feature's branch is one name in every repository, so its plans name one type.
@@ -869,22 +942,38 @@ export function run(argv, cwd = process.cwd()) {
     case "check":
       return each(cmdCheck);
     case "land": {
-      // A concerted push: every repository's gate passes before any of them commits or pushes.
-      if (flags.repo.length && !flags.merged) each((ctx, task) => gate(ctx, task));
       // Only the repository it runs in opens its PR here; each sibling opens its own from its session.
-      return each((ctx, task, here) => cmdLand(ctx, task, here ? flags : { ...flags, noPr: true }));
+      const own = (here) => (here ? flags : { ...flags, noPr: true });
+      if (!flags.repo.length || flags.merged) return each((ctx, task, here) => cmdLand(ctx, task, own(here)));
+      // A concerted push: every repository's gate passes before any of them commits, and every one is prepared
+      // (committed, with what moved brought in) before any of them pushes.
+      each((ctx, task) => gate(ctx, task));
+      const ready = each((ctx, task, here) => ({ ctx, task, here, prep: withLock(ctx, () => prepareLand(ctx, task, own(here))) }));
+      const stopped = Object.values(ready).filter((r) => r.prep.stop).map((r) => `${r.ctx.root} (${r.prep.stop.state})`);
+      return Object.fromEntries(
+        Object.entries(ready).map(([root, r]) => [
+          root,
+          r.prep.stop ||
+            (stopped.length
+              ? { state: r.task.state, note: `ready, not pushed: ${stopped.join(", ")} must be checked and reviewed again first; then land again with the same --repo` }
+              : withLock(r.ctx, () => deliver(r.ctx, r.task, own(r.here), r.prep))),
+        ]),
+      );
     }
     case "abandon":
       return each(cmdAbandon);
-    default: {
-      const src = fs.readFileSync(new URL(import.meta.url), "utf8");
-      const lines = src.split("\n").slice(1);
-      return lines.slice(0, lines.findIndex((l) => !l.startsWith("//"))).map((l) => l.replace(/^\/\/ ?/, "")).join("\n");
-    }
+    default:
+      fail(`unknown command ${cmd}; run --help for the commands`);
   }
 }
 
-if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(new URL(import.meta.url).pathname)) {
+// The header comment above, as the CLI's usage text.
+function usage() {
+  const lines = fs.readFileSync(new URL(import.meta.url), "utf8").split("\n").slice(1);
+  return lines.slice(0, lines.findIndex((l) => !l.startsWith("//"))).map((l) => l.replace(/^\/\/ ?/, "")).join("\n");
+}
+
+if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
   try {
     const out = run(process.argv.slice(2));
     if (typeof out === "string") {

@@ -1,6 +1,6 @@
 ---
 name: workbench
-description: Plan, implement, verify, review and deliver a scoped change in its own git worktree with the Workbench engine. Use when starting a task in a repository that has a .workbench.json or .git/workbench.json, when splitting work into separate branches or PRs, or when landing, pushing or closing a Workbench task.
+description: Plans, implements, verifies, reviews and delivers a scoped change in its own git worktree with the Workbench engine. Use when starting a task in a repository that has a .workbench.json or .git/workbench.json, when splitting work into separate branches or PRs, or when landing, pushing or closing a Workbench task.
 ---
 
 # Workbench
@@ -50,11 +50,11 @@ Run `land --message "<conventional commit subject>"` only when the user or the r
 - the receipt and `review.md` are bound to the current tree and base;
 - `review.md` says `Result: pass`.
 
-It commits through the repository's hooks and never bypasses them. If the base has moved, it integrates the base and asks for check and review again.
+It commits through the repository's hooks and never bypasses them; a hook that changes files stops it at `changed-by-hooks`, for check and review again. If the base has moved, it integrates the base and asks for check and review again.
 
-- **local:** fast-forwards the base branch in the primary checkout, then removes the worktree.
+- **local:** fast-forwards the base branch in the primary checkout, which must have it checked out, then removes the worktree.
 - **direct:** pushes to the remote base, then removes the worktree.
-- **pr:** pushes only the task branch, then opens the PR from `.workbench/tasks/<name>/pr.md`, or updates the open PR when `pr.md` changed. It returns `pushed` with the PR's URL. Write `pr.md` before the first land: `# <PR title>` on the first line, then the description, written per the repository's PR-description convention. PRs open ready for review; `--draft true` opens a draft. With `--repo`, no repository is pushed until every one passes its gate, which makes it the concerted push of a feature. A PR opens only in the repository `land` runs in; each sibling's own session runs `land` to open its PR. Merging follows the repository's approval rules; never merge without that approval.
+- **pr:** pushes only the task branch, then opens the PR from `.workbench/tasks/<name>/pr.md`, or updates the open PR when `pr.md` changed. It returns `pushed` with the PR's URL. Write `pr.md` before the first land: `# <PR title>` on the first line, then the description, written per the repository's PR-description convention. PRs open ready for review; `--draft true` opens a draft. With `--repo`, no repository is pushed until every one passes its gate and is committed with what moved brought in, which makes it the concerted push of a feature. A PR opens only in the repository `land` runs in; each sibling's own session runs `land` to open its PR. Merging follows the repository's approval rules; never merge without that approval.
 
 **Review rounds.** After review comments or a CI failure:
 1. Fix the code in the worktree.

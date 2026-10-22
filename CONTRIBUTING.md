@@ -14,7 +14,7 @@ Requires Node.js 20+ and Git. The engine has no dependencies, so there is nothin
 to install.
 
 ```sh
-node --test tests/
+node --test tests/*.test.mjs
 ```
 
 The complete suite is required before delivery. Tests build throwaway local

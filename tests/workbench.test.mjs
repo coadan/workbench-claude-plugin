@@ -544,3 +544,152 @@ test("a branch on the remote counts as pushed even without an upstream", () => {
   assert.match(run(["sync"], wt).note, /pushed.*keeps its name/);
   assert.equal(git(wt, "branch", "--show-current"), "team/manual");
 });
+
+// ---------------------------------------------------------------- review findings
+
+// A copy of the engine at a path with a space in it, run as the CLI.
+function cli(dir, ...args) {
+  return spawnSync(process.execPath, [path.join(dir, "workbench.mjs"), ...args], { cwd: dir, encoding: "utf8" });
+}
+
+test("the CLI runs from a path with a space in it, and the context hook stays silent there", () => {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wb space-")));
+  fs.copyFileSync(new URL("../scripts/workbench.mjs", import.meta.url), path.join(dir, "workbench.mjs"));
+  const help = cli(dir, "--help");
+  assert.equal(help.status, 0, help.stderr);
+  assert.match(help.stdout, /^Usage: node workbench\.mjs <command>/m);
+  const ctx = cli(dir, "context");
+  assert.deepEqual([ctx.status, ctx.stdout, ctx.stderr], [0, "", ""]);
+});
+
+test("usage for no command, --help and help; an unknown command fails", () => {
+  const dir = repo();
+  for (const argv of [[], ["--help"], ["-h"], ["help"]]) assert.match(run(argv, dir), /^Usage: node workbench\.mjs <command>/m);
+  assert.throws(() => run(["lnad", "--message", "feat: x"], dir), /unknown command lnad/);
+});
+
+test("local land refuses while the primary checkout is on another branch, and delivers nothing", () => {
+  const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
+  const s = begin(dir, "elsewhere", ".");
+  fs.writeFileSync(path.join(s.task.path, "e.txt"), "e\n");
+  run(["check", "elsewhere"], dir);
+  passReview(dir, "elsewhere");
+  git(dir, "checkout", "-q", "-b", "other");
+  const other = git(dir, "rev-parse", "other");
+  assert.throws(() => run(["land", "elsewhere", "--message", "feat: e"], dir), /primary checkout is on other, not main/);
+  assert.equal(git(dir, "rev-parse", "other"), other);
+  assert.equal(git(dir, "rev-parse", "main"), other);
+  assert.ok(fs.existsSync(s.task.path));
+  // Back on main, the same task lands.
+  git(dir, "checkout", "-q", "main");
+  assert.equal(run(["land", "elsewhere", "--message", "feat: e"], dir).state, "landed");
+  assert.equal(git(dir, "show", "main:e.txt"), "e");
+});
+
+test("a commit hook that changes the tree stops land before delivery, for check and review again", () => {
+  const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
+  const hook = path.join(dir, ".git", "hooks", "pre-commit");
+  fs.writeFileSync(hook, "#!/bin/sh\necho formatted >> h.txt && git add h.txt\n");
+  fs.chmodSync(hook, 0o755);
+  const s = begin(dir, "hooked", ".");
+  fs.writeFileSync(path.join(s.task.path, "h.txt"), "h\n");
+  run(["check", "hooked"], dir);
+  passReview(dir, "hooked");
+  const main = git(dir, "rev-parse", "main");
+  assert.throws(() => run(["land", "hooked", "--message", "feat: h"], dir), /commit hooks changed the tree.*run check and review again/);
+  assert.equal(git(dir, "rev-parse", "main"), main);
+  assert.equal(readTask(dir, "hooked").state, "changed-by-hooks");
+  // The hook's change is now committed in the worktree; checked and reviewed, it lands as it is.
+  fs.rmSync(hook);
+  run(["check", "hooked"], dir);
+  passReview(dir, "hooked");
+  assert.equal(run(["land", "hooked", "--message", "feat: h"], dir).state, "landed");
+  assert.equal(git(dir, "show", "main:h.txt"), "h\nformatted");
+});
+
+test("an adopt that fails leaves the task it would have renamed as it was", () => {
+  const { dir } = prRepo("me/");
+  const wt = run(["start", "eager-hopper-9f1e2d"], dir).task.path;
+  git(wt, "push", "-q", "-u", "origin", "me/eager-hopper-9f1e2d");
+  assert.throws(() => run(["adopt", "search-ranking"], wt), /is pushed; it keeps its name/);
+  assert.equal(readTask(dir, "eager-hopper-9f1e2d").name, "eager-hopper-9f1e2d");
+  assert.equal(fs.existsSync(path.join(dir, ".workbench", "tasks", "search-ranking")), false);
+  assert.equal(run(["status"], dir)[0].name, "eager-hopper-9f1e2d");
+});
+
+test("land --merged closes a squash merge onto a base that shifted the changed lines", () => {
+  const { dir, remote } = prRepo();
+  const lines = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`);
+  fs.writeFileSync(path.join(dir, "f.txt"), lines.join("\n") + "\n");
+  git(dir, "add", "f.txt");
+  git(dir, "commit", "-qm", "f");
+  git(dir, "push", "-q", "origin", "main");
+  const s = begin(dir, "shift", "f.txt");
+  fs.writeFileSync(path.join(s.task.path, "f.txt"), lines.map((l, i) => (i === 8 ? "line 9, changed" : l)).join("\n") + "\n");
+  run(["check", "shift"], dir);
+  passReview(dir, "shift");
+  writePr(dir, "shift");
+  run(["land", "shift", "--message", "docs: change line 9"], dir);
+  // main gains a header in the same file, then the forge squash-merges the PR on top of it.
+  const other = forge(remote);
+  fs.writeFileSync(path.join(other, "f.txt"), "header 1\nheader 2\nheader 3\n" + fs.readFileSync(path.join(other, "f.txt"), "utf8"));
+  git(other, "commit", "-qam", "docs: header");
+  git(other, "merge", "-q", "--squash", "origin/docs/shift");
+  git(other, "commit", "-qm", "docs: change line 9 (#2)");
+  git(other, "push", "-q", "origin", "main");
+  assert.equal(run(["land", "shift", "--merged", git(other, "rev-parse", "HEAD")], dir).state, "landed");
+});
+
+test("a lock whose process is alive is kept however old; a dead process's lock is cleared", () => {
+  const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
+  begin(dir, "locked", ".");
+  const lock = path.join(dir, ".workbench", "operation.lock");
+  fs.writeFileSync(lock, String(process.pid));
+  const old = new Date(Date.now() - 60 * 60 * 1000);
+  fs.utimesSync(lock, old, old);
+  assert.throws(() => run(["sync", "locked"], dir), /another workbench operation/);
+  assert.ok(fs.existsSync(lock));
+  const gone = spawnSync(process.execPath, ["-e", "console.log(process.pid)"], { encoding: "utf8" }).stdout.trim();
+  fs.writeFileSync(lock, gone);
+  assert.equal(run(["sync", "locked"], dir).task, "locked");
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test("a concerted land pushes no repository when a sibling's base moved after the gates passed", () => {
+  const hub = prRepo("me/");
+  const app = prRepo("me/");
+  const s = run(["start", "feat-y", "--repo", app.dir], hub.dir);
+  const hubWt = s[hub.dir].task.path;
+  const appWt = s[app.dir].task.path;
+  fs.writeFileSync(path.join(hubWt, "y.txt"), "hub\n");
+  fs.writeFileSync(path.join(appWt, "y.txt"), "app\n");
+  run(["check", "--repo", app.dir], hubWt);
+  passReview(hub.dir, "feat-y");
+  passReview(app.dir, "feat-y");
+  writePr(hub.dir, "feat-y");
+  // The app's base moves on its remote: its gate still passes, but land must integrate it.
+  const other = forge(app.remote);
+  fs.writeFileSync(path.join(other, "moved.txt"), "m\n");
+  git(other, "add", ".");
+  git(other, "commit", "-qm", "chore: move main");
+  git(other, "push", "-q", "origin", "main");
+  const l = run(["land", "--message", "feat: y", "--repo", app.dir], hubWt);
+  assert.equal(l[app.dir].state, "base-moved");
+  assert.equal(git(hub.remote, "branch", "--list", "me/feat-y"), "");
+  assert.equal(git(app.remote, "branch", "--list", "me/feat-y"), "");
+  assert.match(l[hub.dir].note, /not pushed/);
+  // After the app's check and review, the concerted land pushes both.
+  run(["check"], appWt);
+  passReview(app.dir, "feat-y");
+  const again = run(["land", "--message", "feat: y", "--repo", app.dir], hubWt);
+  assert.deepEqual([again[hub.dir].state, again[app.dir].state], ["pushed", "pushed"]);
+});
+
+test("context --hook gives the context as the event's additionalContext, and nothing where it is silent", () => {
+  const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
+  begin(dir, "sub", ".");
+  const out = JSON.parse(run(["context", "--hook", "SubagentStart"], dir));
+  assert.equal(out.hookSpecificOutput.hookEventName, "SubagentStart");
+  assert.match(out.hookSpecificOutput.additionalContext, /sub \[active/);
+  assert.equal(run(["context", "--hook", "SubagentStart"], repo()), "");
+});

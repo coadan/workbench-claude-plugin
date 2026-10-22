@@ -1,8 +1,19 @@
 {
   "name": "workbench",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Scoped tasks in their own git worktree with a plan, registered checks, a review bound to the exact tree, and local, direct-push or pull-request delivery.",
-  "author": { "name": "coadan", "url": "https://github.com/coadan" },
+  "author": {
+    "name": "coadan",
+    "url": "https://github.com/coadan"
+  },
+  "homepage": "https://github.com/coadan/workbench-claude-plugin",
+  "repository": "https://github.com/coadan/workbench-claude-plugin",
   "license": "MIT",
-  "keywords": ["git", "worktree", "workflow", "review", "delivery"]
+  "keywords": [
+    "git",
+    "worktree",
+    "workflow",
+    "review",
+    "delivery"
+  ]
 }

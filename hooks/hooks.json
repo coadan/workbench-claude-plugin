@@ -17,7 +17,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/workbench.mjs\" context",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/scripts/workbench.mjs\" context --hook SubagentStart",
             "timeout": 20
           }
         ]

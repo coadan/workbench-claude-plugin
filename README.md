@@ -12,15 +12,22 @@ Delivery follows the repository's policy: merge locally, push to the base branch
 ## Install
 
 ```bash
+claude plugin marketplace add coadan/workbench-claude-plugin
+claude plugin install workbench@workbench-local
+```
+
+Third-party marketplaces do not update on their own; `claude plugin update workbench@workbench-local` picks up a new version. To work on the plugin, install it from a clone instead, which loads it in place:
+
+```bash
 git clone https://github.com/coadan/workbench-claude-plugin.git
 cd workbench-claude-plugin
-claude plugin marketplace add .
+claude plugin marketplace add ./
 claude plugin install workbench@workbench-local
 ```
 
 The plugin carries the skill and the context hooks. It needs no `WorktreeCreate` or `WorktreeRemove` hook: Claude Code makes every worktree itself, and the workbench adopts it. Remove any worktree hooks an earlier version put in your settings. While those hooks are set, the desktop app's `sync_with_base_branch` refuses the session.
 
-Then open a worktree session in the desktop app (or run `claude -w <name>`) in a configured repository, and adopt it as the session's first step:
+Then open a worktree session in the desktop app (or run `claude -w <name>`) in a configured repository, and adopt it as the session's first step. The skill gives Claude the engine's installed path; from a clone, it is the clone's `scripts/workbench.mjs`:
 
 ```bash
 node /path/to/workbench-claude-plugin/scripts/workbench.mjs adopt search-ranking
@@ -98,7 +105,7 @@ scope:
 | `start <name> [--base <ref>]` | Creates the worktree `.claude/worktrees/<name>` on branch `<branchPrefix><name>`, writes `plan.md` with its front matter, runs the prepare hooks. An explicit `--base` skips the fetch |
 | `adopt [name]` | Run inside the worktree Claude Code put the session in (the desktop app names it `.claude/worktrees/<random>` on `<app prefix>/<random>`). Registers it as task `<name>`, which defaults to the directory name, writes `plan.md` with its front matter and runs the prepare hooks in place. A task an earlier version's hook made under a random name is renamed instead. An unpushed branch becomes `<branchPrefix><name>` (or `<type>/<name>` when the plan already names a type); one pushed under its own name keeps it, so adopt before the first push. A plan still at its template is rewritten |
 | `check [name]` | Runs the checks and writes `check.log` and `receipt.json` (tree hash, base, results, files out of scope), plus a `review.md` template |
-| `land [name] --message <text> [--draft true]` | Applies `plan.md` as `sync` does. Requires a passing receipt and `review.md` (`Result: pass`) bound to the current tree and base. Then commits (through the repository's hooks), integrates a moved base, and delivers by mode. In `pr` mode it pushes the branch, then opens the PR from the task's `pr.md` or, when the PR is already open, updates it if `pr.md` changed. It records state `pushed`. PRs open ready for review unless `--draft true` is given. Run it again for every later round |
+| `land [name] --message <text> [--draft true]` | Applies `plan.md` as `sync` does. Requires a passing receipt and `review.md` (`Result: pass`) bound to the current tree and base. Then commits (through the repository's hooks), integrates a moved base, and delivers by mode. A commit hook that changes files (a formatter) stops it at `changed-by-hooks`, the commit kept, for check and review again. In `local` mode the primary checkout must have the base branch checked out. In `pr` mode it pushes the branch, then opens the PR from the task's `pr.md` or, when the PR is already open, updates it if `pr.md` changed. It records state `pushed`. PRs open ready for review unless `--draft true` is given. Run it again for every later round |
 | `land [name] --merged <sha>` | After a PR merges: confirms the merge against the PR branch's last pushed state (comparing patches for a squash or rebase merge) and removes the worktree |
 | `abandon <name>` | Removes a clean worktree (if it still exists) and keeps the evidence and the branch |
 
@@ -116,7 +123,7 @@ Task evidence lives under `<repo>/.workbench/tasks/<name>/` (`task.json`, `plan.
 | `adopt <name> --repo ../app` | Adopts the current worktree, then starts `<name>` in each sibling with this plan's type and objective, and scope `.` |
 | `sync --repo ../app` | Refuses when the repositories' plans name different types; otherwise applies each repository's own plan |
 | `status`, `check`, `abandon` with `--repo` | Run in each one |
-| `land --message <text> --repo ../app` | The concerted push: every repository's receipt and review must pass first, so a failing one stops all of them before anything is committed or pushed |
+| `land --message <text> --repo ../app` | The concerted push: every repository's receipt and review must pass first, so a failing one stops all of them before anything is committed. Then every repository commits and brings in what moved before any of them pushes; one that must be checked again (`base-moved`, `branch-moved`) stops the push for all |
 
 ## Pull request descriptions: pr.md
 
@@ -161,7 +168,7 @@ A shortcut for local work: `adopt <feature> --repo ../app` in one session create
 
 ### Context
 
-`SessionStart` (startup, resume, clear, compact, fork) and `SubagentStart` print the mode, the base and the active tasks. Inside a task worktree they also give:
+`SessionStart` (startup, resume, clear, compact, fork) and `SubagentStart` give the mode, the base and the active tasks: as plain output for `SessionStart`, and as `hookSpecificOutput.additionalContext` (`context --hook SubagentStart`) for `SubagentStart`, which takes context only that way. Inside a task worktree they also give:
 - the task's objective, branch and last check;
 - its `plan.md`;
 - the rule: check, review, then land only when authorised;
@@ -176,7 +183,7 @@ Nothing is printed in a repository without a policy.
 This repository uses its own policy (`.workbench.json`, local mode). Run the tests with:
 
 ```bash
-node --test tests/
+node --test tests/*.test.mjs
 ```
 
 [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)

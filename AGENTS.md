@@ -11,6 +11,7 @@ See [contribution guidance](CONTRIBUTING.md) and [the Workbench skill](skills/wo
 - The engine has no dependencies and needs Node.js 20+ and Git. Keep it one file.
 - Hook and check commands are argument arrays, run without a shell.
 - Tests use isolated local repositories and the fake `gh` in `tests/fake-gh.mjs`; local
-  mode never touches the network. `node --test tests/` is the registered check.
+  mode never touches the network. The registered check runs each `tests/*.test.mjs`
+  file by name; add a new test file to `.workbench.json` too.
 - Update the skill and the README when the configuration, CLI or delivery contract changes.
 - Report the checks and the landed commit.
