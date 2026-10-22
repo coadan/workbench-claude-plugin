@@ -12,10 +12,9 @@ Delivery follows the repository's policy: merge locally, push to the base branch
 ## Install
 
 ```bash
-claude plugin marketplace add /path/to/workbench-claude-plugin
-```
-
-```bash
+git clone https://github.com/coadan/workbench-claude-plugin.git
+cd workbench-claude-plugin
+claude plugin marketplace add .
 claude plugin install workbench@workbench-local
 ```
 
@@ -180,6 +179,8 @@ This repository uses its own policy (`.workbench.json`, local mode). Run the tes
 node --test tests/
 ```
 
+[Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
 ## License
 
-MIT
+[MIT](LICENSE)

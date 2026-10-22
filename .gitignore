@@ -1,2 +1,6 @@
-.workbench/
 node_modules/
+.workbench/
+.claude/worktrees/
+.DS_Store
+.env
+.env.*
