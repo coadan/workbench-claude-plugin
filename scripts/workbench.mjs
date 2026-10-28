@@ -15,7 +15,8 @@
 //   land [name] --message <text> [--draft true]
 //                                   commit, verify receipt + review, deliver by mode
 //                                   (pr: push, then open or update the PR from the task's pr.md)
-//   land [name] --merged <sha>      after a PR merged: confirm and clean up
+//   land [name] --merged <sha>      after a PR merged: confirm, clean up and run hooks.merged; on a landed
+//                                   task, run hooks.merged again (after one failed)
 //   abandon <name>                  remove a task's clean worktree, keep its evidence
 //   context [--hook <event>]        short context for hooks (silent when unconfigured); --hook prints it
 //                                   as the event's hookSpecificOutput.additionalContext JSON
@@ -99,6 +100,7 @@ function loadConfig(root) {
         integrate: raw.integrate || "merge", // merge | rebase: how a moved base is brought in
         prepare: raw.hooks?.prepare || [],
         check: raw.hooks?.check || [],
+        merged: raw.hooks?.merged || [], // run once the task's change is on the base branch
       };
     }
   }
@@ -231,12 +233,12 @@ function fetchBase(ctx) {
   if (!r.ok) fail(`fetch ${ctx.cfg.remote} ${ctx.cfg.branch} failed: ${r.err}`);
 }
 
-function runHooks(hooks, cwd, logFile) {
+function runHooks(hooks, cwd, logFile, env) {
   const results = [];
   for (const h of hooks) {
     if (!Array.isArray(h.command) || h.command.length === 0) fail(`hook ${h.name}: command must be a non-empty array`);
     const t0 = Date.now();
-    const r = spawnSync(h.command[0], h.command.slice(1), { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    const r = spawnSync(h.command[0], h.command.slice(1), { cwd, encoding: "utf8", maxBuffer: 64 * 1024 * 1024, env: env && { ...process.env, ...env } });
     const out = `$ ${h.command.join(" ")}\n${r.stdout || ""}${r.stderr || ""}${r.error ? String(r.error) + "\n" : ""}`;
     if (logFile) fs.appendFileSync(logFile, `\n===== ${h.name} (exit ${r.status}) =====\n${out}`);
     results.push({ name: h.name, ok: r.status === 0, exit: r.status, ms: Date.now() - t0 });
@@ -736,6 +738,12 @@ function prHead(ctx, task) {
 }
 
 function closeAfterMerge(ctx, task, sha) {
+  if (task.state === "landed") {
+    // Landed already: run hooks.merged again (one failed, or the policy gained one), for that merge only.
+    if (task.landed !== sha) fail(`${task.name} landed as ${task.landed}, not ${sha}`);
+    const merged = runMerged(ctx, task, sha);
+    return { state: task.state, landed: sha, ...merged };
+  }
   fetchBase(ctx);
   if (!tryGit(ctx.root, "merge-base", "--is-ancestor", sha, task.base).ok) fail(`${sha} is not on ${task.base}`);
   const tip = prHead(ctx, task) || task.pushed || git(task.path, "rev-parse", "HEAD");
@@ -766,7 +774,30 @@ function finish(ctx, task, sha) {
   task.state = "landed";
   task.landed = sha;
   writeTask(ctx, task);
-  return { state: task.state, landed: sha, kept: taskDir(ctx, task.name), note: `branch ${task.branch} kept for recovery` };
+  const merged = runMerged(ctx, task, sha);
+  return { state: task.state, landed: sha, kept: taskDir(ctx, task.name), note: `branch ${task.branch} kept for recovery`, ...merged };
+}
+
+// hooks.merged: the repository's own commands once the task's change is on the base branch (a PR merged, or a
+// local or direct land), run in the primary checkout with the task in the environment and logged to merged.log.
+// The task is landed whatever they answer; a failed one is re-run by land --merged <sha>, so they must be safe
+// to run twice.
+function runMerged(ctx, task, sha) {
+  if (!ctx.cfg.merged.length) return {};
+  const dir = taskDir(ctx, task.name);
+  const env = {
+    WORKBENCH_TASK: task.name,
+    WORKBENCH_TASK_DIR: dir,
+    WORKBENCH_BRANCH: task.branch,
+    WORKBENCH_BASE: ctx.cfg.branch,
+    WORKBENCH_MERGED: sha,
+    WORKBENCH_PR: task.pr || "",
+  };
+  const results = runHooks(ctx.cfg.merged, ctx.root, path.join(dir, "merged.log"), env);
+  task.mergedHooks = results;
+  writeTask(ctx, task);
+  if (results.every((r) => r.ok)) return { merged: results };
+  return { merged: results, mergedNote: `a merged hook failed (see ${path.join(dir, "merged.log")}); fix the cause, then run land ${task.name} --merged ${sha} to run them again` };
 }
 
 function cmdAbandon(ctx, task) {

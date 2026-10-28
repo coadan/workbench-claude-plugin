@@ -19,6 +19,7 @@ Run `inspect`. The configuration is `.workbench.json` at the repository root (sh
   A remote existing does not by itself mean PR mode. If the policy is not stated, ask.
 - **`hooks.prepare`:** commands run in a new worktree.
 - **`hooks.check`:** commands that verify it.
+- **`hooks.merged`:** commands run in the primary checkout once the task's change is on the base branch (at `land --merged` in pr mode, at `land` in local and direct mode), with `WORKBENCH_TASK`, `WORKBENCH_TASK_DIR`, `WORKBENCH_BRANCH`, `WORKBENCH_BASE`, `WORKBENCH_MERGED` and `WORKBENCH_PR` set; output in `merged.log`. A repository uses them to act on a merge, such as moving its tracker's issues.
 
 Commands are argument arrays, run without a shell. Add `branchPrefix` (a task's branch prefix while its plan names no type; default `claude/`), `branch`, `remote` and `integrate` (`merge` or `rebase`) as the repository requires; a repository that forbids rebase uses `merge`.
 
@@ -68,7 +69,7 @@ If the PR branch gained commits elsewhere (a suggestion committed on the forge, 
 From the push on, the Claude desktop app tracks the PR. It binds every PR a session creates with `gh pr create`, but Auto-fix and address-comments watch only the session's primary PR. Review comments and CI usually take several rounds, so:
 1. Open each PR from that repository's own desktop-app worktree session: one PR per session, so that Auto-fix watches each of them and `sync_with_base_branch` works, since the app made that worktree. A session that entered a worktree with `EnterWorktree` gets the PR bar and Auto-fix, but expect `sync_with_base_branch` to refuse it; merge a moved base with `land` or `git merge` there.
 2. Then read the PR with the app's PR tools (`get_status`), not by polling `gh`. The app does not see a PR that `land` opened, so bind it right after the first land: call `bind_pr` with the URL `land` returned. It becomes the session's primary PR. Address review comments in that worktree, as review rounds. The workbench records the PR's URL but does not track its state.
-3. After the forge merges a PR, run `land --merged <sha>`. It compares the merge against the PR branch's last pushed state (the remote branch, or the PR's head commit from the forge when the merge deleted the branch), then removes the worktree. If the session was archived first, the app has already removed the worktree, and `status` shows the task as `worktreeGone` until `land --merged` or `abandon` closes it.
+3. After the forge merges a PR, run `land --merged <sha>`. It compares the merge against the PR branch's last pushed state (the remote branch, or the PR's head commit from the forge when the merge deleted the branch), then removes the worktree and runs `hooks.merged`. The task is landed whatever they answer; when the result carries `mergedNote`, fix the cause and run `land <name> --merged <sha>` again, which re-runs only the hooks. If the session was archived first, the app has already removed the worktree, and `status` shows the task as `worktreeGone` until `land --merged` or `abandon` closes it.
 
 `status` lists the tasks. `abandon <name>` removes a clean worktree. A task's evidence (task.json, plan.md, receipt.json, review.md, the logs) and its branch are kept after landing. In your report, separate a pushed branch, an open PR and a merged one.
 

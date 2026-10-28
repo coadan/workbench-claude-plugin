@@ -69,6 +69,7 @@ Put one of these files in the repository:
 | `integrate` | How a moved base enters a task branch: `merge` (default) or `rebase` |
 | `hooks.prepare` | Commands run in a new worktree. A failure keeps the worktree for diagnosis |
 | `hooks.check` | Commands that verify a task. A check that changes files voids verification |
+| `hooks.merged` | Commands run in the primary checkout once a task's change is on the base branch: at `land --merged` in pr mode, at `land` in local and direct mode. They get `WORKBENCH_TASK`, `WORKBENCH_TASK_DIR`, `WORKBENCH_BRANCH`, `WORKBENCH_BASE`, `WORKBENCH_MERGED` (the commit on the base) and `WORKBENCH_PR` (the PR's URL, or empty), and log to `merged.log`. The task is landed whatever they answer; `land <name> --merged <sha>` runs them again, so they must be safe to run twice |
 
 Commands are argument arrays and run without a shell.
 
@@ -106,7 +107,7 @@ scope:
 | `adopt [name]` | Run inside the worktree Claude Code put the session in (the desktop app names it `.claude/worktrees/<random>` on `<app prefix>/<random>`). Registers it as task `<name>`, which defaults to the directory name, writes `plan.md` with its front matter and runs the prepare hooks in place. A task an earlier version's hook made under a random name is renamed instead. An unpushed branch becomes `<branchPrefix><name>` (or `<type>/<name>` when the plan already names a type); one pushed under its own name keeps it, so adopt before the first push. A plan still at its template is rewritten |
 | `check [name]` | Runs the checks and writes `check.log` and `receipt.json` (tree hash, base, results, files out of scope), plus a `review.md` template |
 | `land [name] --message <text> [--draft true]` | Applies `plan.md` as `sync` does. Requires a passing receipt and `review.md` (`Result: pass`) bound to the current tree and base. Then commits (through the repository's hooks), integrates a moved base, and delivers by mode. A commit hook that changes files (a formatter) stops it at `changed-by-hooks`, the commit kept, for check and review again. In `local` mode the primary checkout must have the base branch checked out. In `pr` mode it pushes the branch, then opens the PR from the task's `pr.md` or, when the PR is already open, updates it if `pr.md` changed. It records state `pushed`. PRs open ready for review unless `--draft true` is given. Run it again for every later round |
-| `land [name] --merged <sha>` | After a PR merges: confirms the merge against the PR branch's last pushed state (comparing patches for a squash or rebase merge) and removes the worktree |
+| `land [name] --merged <sha>` | After a PR merges: confirms the merge against the PR branch's last pushed state (comparing patches for a squash or rebase merge), removes the worktree and runs `hooks.merged`; on a landed task, runs `hooks.merged` again for that merge |
 | `abandon <name>` | Removes a clean worktree (if it still exists) and keeps the evidence and the branch |
 
 Without a name, a command acts on the task whose worktree contains the current directory.

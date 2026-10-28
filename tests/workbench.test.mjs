@@ -211,6 +211,86 @@ test("land --merged still refuses a differing patch when the PR branch was delet
   assert.ok(fs.existsSync(wt));
 });
 
+// A merged hook that writes the environment it was given, as JSON, to <out>; with fail, it then exits 1.
+function envHook(out, fail = false) {
+  const keys = ["WORKBENCH_TASK", "WORKBENCH_TASK_DIR", "WORKBENCH_BRANCH", "WORKBENCH_BASE", "WORKBENCH_MERGED", "WORKBENCH_PR"];
+  const src = `const fs=require("fs");const k=${JSON.stringify(keys)};fs.appendFileSync(${JSON.stringify(out)},JSON.stringify(Object.fromEntries(k.map(x=>[x,process.env[x]])))+"\\n");process.exit(${fail ? 1 : 0})`;
+  return { name: "record", command: ["node", "-e", src] };
+}
+const hookRuns = (out) => (fs.existsSync(out) ? fs.readFileSync(out, "utf8").trim().split("\n").map((l) => JSON.parse(l)) : []);
+
+test("land --merged runs hooks.merged in the primary checkout once the PR's squash is on the base", () => {
+  const { dir, remote } = prRepo();
+  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "wb-hook-")), "runs.jsonl");
+  const cfg = JSON.parse(fs.readFileSync(path.join(dir, ".git", "workbench.json"), "utf8"));
+  cfg.hooks.merged = [envHook(out)];
+  fs.writeFileSync(path.join(dir, ".git", "workbench.json"), JSON.stringify(cfg));
+  const s = begin(dir, "h1", "z.txt");
+  fs.writeFileSync(path.join(s.task.path, "z.txt"), "z\n");
+  run(["check", "h1"], dir);
+  passReview(dir, "h1");
+  writePr(dir, "h1");
+  const l = run(["land", "h1", "--message", "docs: z"], dir);
+  assert.equal(hookRuns(out).length, 0, "a pushed branch is not on the base yet");
+  const sha = squashAndDelete(remote, "docs/h1");
+  const done = run(["land", "h1", "--merged", sha], dir);
+  assert.equal(done.state, "landed");
+  assert.deepEqual(done.merged.map((r) => [r.name, r.ok]), [["record", true]]);
+  assert.equal(done.mergedNote, undefined);
+  const [env] = hookRuns(out);
+  assert.deepEqual(env, {
+    WORKBENCH_TASK: "h1",
+    WORKBENCH_TASK_DIR: path.join(dir, ".workbench", "tasks", "h1"),
+    WORKBENCH_BRANCH: "docs/h1",
+    WORKBENCH_BASE: "main",
+    WORKBENCH_MERGED: sha,
+    WORKBENCH_PR: l.pr,
+  });
+  assert.match(fs.readFileSync(path.join(dir, ".workbench", "tasks", "h1", "merged.log"), "utf8"), /===== record \(exit 0\) =====/);
+});
+
+test("a local land runs hooks.merged on the commit it put on the base; no hook, no merged answer", () => {
+  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "wb-hook-")), "runs.jsonl");
+  const dir = repo({ mode: "local", hooks: { check: [checkOk], merged: [envHook(out)] } });
+  const s = begin(dir, "h2", "b.txt");
+  fs.writeFileSync(path.join(s.task.path, "b.txt"), "b\n");
+  run(["check", "h2"], dir);
+  passReview(dir, "h2");
+  const l = run(["land", "h2", "--message", "feat: b"], dir);
+  assert.equal(l.state, "landed");
+  const [env] = hookRuns(out);
+  assert.equal(env.WORKBENCH_MERGED, git(dir, "rev-parse", "main"));
+  assert.equal(env.WORKBENCH_PR, "");
+  const plain = repo({ mode: "local", hooks: { check: [checkOk] } });
+  const p = begin(plain, "h3", "c.txt");
+  fs.writeFileSync(path.join(p.task.path, "c.txt"), "c\n");
+  run(["check", "h3"], plain);
+  passReview(plain, "h3");
+  assert.equal(run(["land", "h3", "--message", "feat: c"], plain).merged, undefined);
+});
+
+test("a failed merged hook leaves the task landed, and land --merged runs the hooks again for that merge only", () => {
+  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "wb-hook-")), "runs.jsonl");
+  const dir = repo({ mode: "local", hooks: { check: [checkOk], merged: [envHook(out, true)] } });
+  const s = begin(dir, "h4", "b.txt");
+  fs.writeFileSync(path.join(s.task.path, "b.txt"), "b\n");
+  run(["check", "h4"], dir);
+  passReview(dir, "h4");
+  const l = run(["land", "h4", "--message", "feat: b"], dir);
+  assert.equal(l.state, "landed");
+  assert.equal(l.merged[0].ok, false);
+  assert.match(l.mergedNote, new RegExp(`land h4 --merged ${l.landed}`));
+  assert.equal(readTask(dir, "h4").mergedHooks[0].ok, false);
+  // The cause is fixed: the policy's hook now passes.
+  fs.writeFileSync(path.join(dir, ".git", "workbench.json"), JSON.stringify({ mode: "local", hooks: { check: [checkOk], merged: [envHook(out)] } }));
+  assert.throws(() => run(["land", "h4", "--merged", git(dir, "rev-parse", "main~1")], dir), /landed as/);
+  const again = run(["land", "h4", "--merged", l.landed], dir);
+  assert.equal(again.state, "landed");
+  assert.equal(again.merged[0].ok, true);
+  assert.equal(hookRuns(out).length, 2);
+  assert.equal(readTask(dir, "h4").mergedHooks[0].ok, true);
+});
+
 test("context lists active tasks in a configured repository", () => {
   const dir = repo({ mode: "local", hooks: { check: [checkOk] } });
   begin(dir, "t5", "w");
