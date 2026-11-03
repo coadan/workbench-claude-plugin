@@ -14,7 +14,8 @@
 //   check [name]                    run registered checks, write the receipt
 //   land [name] --message <text> [--draft true]
 //                                   commit, verify receipt + review, deliver by mode
-//                                   (pr: push, then open or update the PR from the task's pr.md)
+//                                   (pr: push, then open or update the PR from the task's pr.md; inside
+//                                   Claude Code, print the gh pr create command instead of opening it)
 //   land [name] --merged <sha>      after a PR merged: confirm, clean up and run hooks.merged; on a landed
 //                                   task, run hooks.merged again (after one failed)
 //   abandon <name>                  remove a task's clean worktree, keep its evidence
@@ -653,13 +654,19 @@ function deliver(ctx, task, flags, { head, prMd }) {
   if (flags.noPr) return { ...out, note: "pushed; run land in this repository's own session to open its PR there" };
   const pr = syncPr(ctx, task, prMd, flags);
   writeTask(ctx, task);
+  if (pr.action === "printed") {
+    return {
+      ...out,
+      prAction: pr.action,
+      prCommand: pr.command,
+      note: "run prCommand as your own Bash command, so the app counts the PR as this session's; then call get_status, and set_monitor with auto_fix true and the URL it printed. Merging needs the repository's own approval",
+    };
+  }
   return {
     ...out,
     pr: pr.url,
     prAction: pr.action,
-    note: pr.action === "created"
-      ? "bind this PR to the session with the app's bind_pr and this URL: the app does not see a PR opened inside land. It then tracks review comments and CI. Merging needs the repository's own approval"
-      : "pushed to the open PR. Merging needs the repository's own approval",
+    note: pr.action === "created" ? "opened the PR. Merging needs the repository's own approval" : "pushed to the open PR. Merging needs the repository's own approval",
   };
 }
 
@@ -690,21 +697,30 @@ function readPrMd(ctx, task) {
   return { title: m[1].trim(), body: m[2].trim() + "\n", hash: crypto.createHash("sha256").update(text).digest("hex") };
 }
 
-// Open the task's PR from this session, so the app makes it this session's primary PR
-// (Auto-fix watches only that one), or bring an open PR's title and description in line
-// with pr.md when pr.md changed since the last sync; edits made on the forge survive
-// until then.
+// Open the task's PR, or bring an open PR's title and description in line with pr.md when
+// pr.md changed since the last sync; edits made on the forge survive until then. Inside
+// Claude Code (CLAUDECODE=1) land only prints the gh pr create command, its body in a file:
+// the desktop app lets Auto-fix watch a PR only when the session's own Bash call opened it.
 function syncPr(ctx, task, prMd, flags) {
   const open = openPrFor(task);
   if (open) return updatePr(task, open, prMd);
-  const args = ["pr", "create", "--base", ctx.cfg.branch, "--head", task.branch, "--title", prMd.title, "--body", prMd.body];
+  const args = ["pr", "create", "--base", ctx.cfg.branch, "--head", task.branch, "--title", prMd.title];
   if (flags.draft === "true") args.push("--draft");
-  const c = forge(task.path, ...args);
+  if (process.env.CLAUDECODE === "1") {
+    const bodyFile = path.join(taskDir(ctx, task.name), "pr-body.md");
+    fs.writeFileSync(bodyFile, prMd.body);
+    task.prSynced = prMd.hash; // the command opens the PR from this pr.md, so the next land leaves it as it is
+    return { action: "printed", command: `cd ${shellQuote(task.path)} && gh ${[...args, "--body-file", bodyFile].map(shellQuote).join(" ")}` };
+  }
+  const c = forge(task.path, ...args, "--body", prMd.body);
   if (!c.ok) fail(`the branch is pushed, but opening its PR failed (re-run land to retry): ${c.err || c.out}`);
   task.pr = c.out.split("\n").pop();
   task.prSynced = prMd.hash;
   return { url: task.pr, action: "created" };
 }
+
+// One word for a POSIX shell: as it is when it needs no quoting, else in single quotes.
+const shellQuote = (s) => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replace(/'/g, `'\\''`)}'`);
 
 function openPrFor(task) {
   const v = forge(task.path, "pr", "view", task.branch, "--json", "url,state");
@@ -753,6 +769,11 @@ function closeAfterMerge(ctx, task, sha) {
     // the base gained lines above the change before the merge.
     const from = tryGit(ctx.root, "merge-base", tip, `${sha}^`).out || task.baseSha;
     if (patchId(ctx.root, from, tip) !== patchId(ctx.root, `${sha}^`, sha)) fail("the merged commit's patch differs from the pushed branch; investigate before closing");
+  }
+  // A PR the agent opened from land's printed command, with no land or sync since, is recorded here.
+  if (ctx.cfg.mode === "pr" && !task.pr) {
+    const v = forge(ctx.root, "pr", "view", task.branch, "--json", "url");
+    if (v.ok) task.pr = JSON.parse(v.out).url;
   }
   return finish(ctx, task, sha);
 }

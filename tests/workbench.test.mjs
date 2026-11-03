@@ -447,6 +447,71 @@ test("land --draft true opens a draft PR", () => {
   assert.equal(forgeState().prs[`${remote}#me/d1`].draft, true);
 });
 
+// Run fn as land runs inside Claude Code (CLAUDECODE=1).
+function inClaudeCode(fn) {
+  process.env.CLAUDECODE = "1";
+  try {
+    return fn();
+  } finally {
+    delete process.env.CLAUDECODE;
+  }
+}
+
+// Run land's printed command as the agent's own Bash call would, with the fake gh as `gh`.
+function runPrinted(command) {
+  const bin = fs.mkdtempSync(path.join(os.tmpdir(), "wb-bin-"));
+  fs.symlinkSync(process.env.WORKBENCH_GH, path.join(bin, "gh"));
+  execFileSync("sh", ["-c", command], { env: { ...process.env, PATH: `${bin}:${process.env.PATH}` }, encoding: "utf8" });
+}
+
+test("inside Claude Code, land pushes and prints the gh pr create command, which opens the PR from pr.md", () => {
+  const { dir, remote } = prRepo("me/");
+  const s = begin(dir, "c1", "c.txt");
+  fs.writeFileSync(path.join(s.task.path, "c.txt"), "c\n");
+  run(["check", "c1"], dir);
+  passReview(dir, "c1");
+  const title = `feat(c): it's "c" for $HOME`;
+  const body = "## The technical spec\n\nUses `c.txt`, $PATH and it's \"quoted\".\n";
+  writePr(dir, "c1", title, body);
+  const l = inClaudeCode(() => run(["land", "c1", "--message", "feat: c", "--draft", "true"], dir));
+  assert.equal(l.state, "pushed");
+  assert.equal(git(remote, "rev-parse", "me/c1"), l.head);
+  assert.equal(l.prAction, "printed");
+  assert.equal(l.pr, undefined);
+  assert.match(l.prCommand, /^cd \S+ && gh pr create --base main --head me\/c1 --title .+ --draft --body-file \S+$/);
+  assert.deepEqual(forgeState().calls.filter((c) => c[1] === "create" && c.includes("me/c1")), []);
+  runPrinted(l.prCommand);
+  const pr = forgeState().prs[`${remote}#me/c1`];
+  assert.deepEqual([pr.title, pr.body, pr.base, pr.draft], [title, body, "main", true]);
+  // The open PR is the one later rounds update, as outside Claude Code.
+  const edits = () => forgeState().calls.filter((c) => c[1] === "edit" && c[2] === pr.url).length;
+  assert.equal(inClaudeCode(() => run(["land", "c1", "--message", "feat: c"], dir)).prAction, "unchanged");
+  assert.equal(edits(), 0);
+  assert.equal(readTask(dir, "c1").pr, pr.url);
+  writePr(dir, "c1", "feat(c): add c, retitled", "Reworded.\n");
+  assert.equal(inClaudeCode(() => run(["sync"], s.task.path)).prAction, "updated");
+  assert.equal(forgeState().prs[`${remote}#me/c1`].title, "feat(c): add c, retitled");
+  assert.equal(edits(), 1);
+});
+
+test("land --merged records the URL of a PR the agent opened from the printed command", () => {
+  const { dir, remote } = prRepo("me/");
+  const s = begin(dir, "c2", "c.txt");
+  fs.writeFileSync(path.join(s.task.path, "c.txt"), "c\n");
+  run(["check", "c2"], dir);
+  passReview(dir, "c2");
+  writePr(dir, "c2");
+  runPrinted(inClaudeCode(() => run(["land", "c2", "--message", "feat: c"], dir)).prCommand);
+  assert.equal(readTask(dir, "c2").pr, undefined);
+  const other = forge(remote);
+  git(other, "merge", "-q", "--squash", "origin/me/c2");
+  git(other, "commit", "-qm", "feat: c (#1)");
+  git(other, "push", "-q", "origin", "main");
+  const done = inClaudeCode(() => run(["land", "c2", "--merged", git(other, "rev-parse", "HEAD")], dir));
+  assert.equal(done.state, "landed");
+  assert.equal(readTask(dir, "c2").pr, forgeState().prs[`${remote}#me/c2`].url);
+});
+
 // Land a task with one file through to an open PR.
 function landed(prefix, name, file) {
   const r = prRepo(prefix);
