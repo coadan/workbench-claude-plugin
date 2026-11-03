@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // A stand-in for gh: `pr view|create|edit`, PRs kept per origin URL and head branch
 // in the JSON file FAKE_GH_STATE, every call appended to its `calls`. Tests point
-// WORKBENCH_GH at this file so nothing reaches a forge.
+// WORKBENCH_GH at this file so nothing reaches a forge. Tests run outside Claude Code
+// unless one sets CLAUDECODE itself, so land opens the PR through this file.
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
@@ -11,6 +12,7 @@ export function install() {
   const file = new URL(import.meta.url).pathname;
   fs.chmodSync(file, 0o755);
   process.env.WORKBENCH_GH = file;
+  delete process.env.CLAUDECODE;
   process.env.FAKE_GH_STATE = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "fake-gh-")), "state.json");
 }
 
@@ -39,7 +41,8 @@ function main(argv) {
     }
   } else if (verb === "create") {
     const url = `https://forge.example/pull/${Object.keys(state.prs).length + 1}`;
-    state.prs[`${origin}#${flag("--head")}`] = { url, state: "OPEN", title: flag("--title"), body: flag("--body"), base: flag("--base"), draft: argv.includes("--draft") };
+    const body = argv.includes("--body-file") ? fs.readFileSync(flag("--body-file"), "utf8") : flag("--body");
+    state.prs[`${origin}#${flag("--head")}`] = { url, state: "OPEN", title: flag("--title"), body, base: flag("--base"), draft: argv.includes("--draft") };
     console.log(url);
   } else if (verb === "edit") {
     const pr = Object.values(state.prs).find((p) => p.url === target);
