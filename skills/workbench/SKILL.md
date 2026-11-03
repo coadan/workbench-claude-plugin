@@ -19,6 +19,7 @@ Run `inspect`. The configuration is `.workbench.json` at the repository root (sh
   A remote existing does not by itself mean PR mode. If the policy is not stated, ask.
 - **`hooks.prepare`:** commands run in a new worktree.
 - **`hooks.check`:** commands that verify it.
+- **`links`** (optional): git-ignored paths every new worktree gets as symlinks into the primary checkout (shared notes, caches). Ignore each with a pattern without a trailing slash (`notes`, not `notes/`); a link git does not ignore fails setup.
 
 Commands are argument arrays, run without a shell. Add `branchPrefix` (a task's branch prefix while its plan names no type; default `claude/`), `branch`, `remote` and `integrate` (`merge` or `rebase`) as the repository requires; a repository that forbids rebase uses `merge`.
 

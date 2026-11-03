@@ -100,10 +100,25 @@ function loadConfig(root) {
         integrate: raw.integrate || "merge", // merge | rebase: how a moved base is brought in
         prepare: raw.hooks?.prepare || [],
         check: raw.hooks?.check || [],
+        links: linksOf(file, raw.links),
       };
     }
   }
   return null;
+}
+
+// links: git-ignored paths, relative to the repository root, that every task worktree gets as a
+// symlink into the primary checkout, so notes and caches are shared rather than copied per task.
+function linksOf(file, raw) {
+  if (raw === undefined) return [];
+  if (!Array.isArray(raw)) fail(`${file}: links must be an array of relative paths`);
+  return raw.map((p) => {
+    if (typeof p !== "string" || !p.trim()) fail(`${file}: links entries must be non-empty strings`);
+    const n = path.posix.normalize(p.trim().replace(/\\/g, "/")).replace(/\/+$/, "");
+    if (path.posix.isAbsolute(n) || n === "." || n === ".." || n.startsWith("../")) fail(`${file}: link ${JSON.stringify(p)} must stay inside the repository`);
+    if (n === ".git" || n.startsWith(".git/") || n === ".workbench" || n.startsWith(".workbench/") || n.startsWith(".claude/worktrees")) fail(`${file}: link ${JSON.stringify(p)} names a path the workbench owns`);
+    return n;
+  });
 }
 
 function ctxAt(root, cfg) {
@@ -439,13 +454,21 @@ function register(ctx, task) {
   fs.mkdirSync(dir, { recursive: true });
   writeTask(ctx, task);
   fs.writeFileSync(path.join(dir, "plan.md"), planTemplate(task));
+  // Links come first, so prepare hooks can use what they share.
+  const links = linkWorktree(ctx.root, task.path, ctx.cfg.links);
+  const linked = links.length ? { links } : {};
+  if (links.some((l) => !l.ok)) {
+    task.state = "prepare-failed";
+    writeTask(ctx, task);
+    return { task, ...linked, prepare: [], note: "a link failed; the worktree is kept for diagnosis (see links)" };
+  }
   const prep = runHooks(ctx.cfg.prepare, task.path, path.join(dir, "prepare.log"));
   if (prep.some((r) => !r.ok)) {
     task.state = "prepare-failed";
     writeTask(ctx, task);
-    return { task, prepare: prep, note: "a prepare hook failed; the worktree is kept for diagnosis (see prepare.log)" };
+    return { task, ...linked, prepare: prep, note: "a prepare hook failed; the worktree is kept for diagnosis (see prepare.log)" };
   }
-  return { task, prepare: prep, plan: path.join(dir, "plan.md") };
+  return { task, ...linked, prepare: prep, plan: path.join(dir, "plan.md") };
 }
 
 // seed: the front matter values a sibling repository's task starts from (adopt --repo, start --repo).
@@ -779,10 +802,18 @@ function patchId(cwd, a, b) {
   return id.stdout.split(" ")[0].trim();
 }
 
+// Remove a worktree the caller has found clean. git refuses any worktree that contains submodules
+// unless forced; the clean check (which covers submodule changes too) is what makes --force safe.
+// Symlinks, links included, are removed without following them.
+function removeWorktree(ctx, wt) {
+  const force = fs.existsSync(path.join(wt, ".gitmodules")) ? ["--force"] : [];
+  git(ctx.root, "worktree", "remove", ...force, wt);
+}
+
 function finish(ctx, task, sha) {
   if (fs.existsSync(task.path)) {
     if (tryGit(task.path, "status", "--porcelain").out) fail("the worktree has uncommitted changes; nothing is removed");
-    git(ctx.root, "worktree", "remove", task.path);
+    removeWorktree(ctx, task.path);
   } else tryGit(ctx.root, "worktree", "prune"); // Claude Code removed it already
   task.state = "landed";
   task.landed = sha;
@@ -794,7 +825,7 @@ function cmdAbandon(ctx, task) {
   return withLock(ctx, () => {
     if (fs.existsSync(task.path)) {
       if (tryGit(task.path, "status", "--porcelain").out) fail("the worktree has uncommitted changes; commit, stash or remove them first");
-      git(ctx.root, "worktree", "remove", task.path);
+      removeWorktree(ctx, task.path);
     }
     task.state = "abandoned";
     writeTask(ctx, task);
@@ -861,6 +892,38 @@ function taskName(raw) {
   const n = String(raw || "").toLowerCase().replace(/[^a-z0-9-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 63);
   if (!NAME.test(n)) fail(`cannot make a task name from ${JSON.stringify(raw)}`);
   return n;
+}
+
+// Give a new worktree the policy's links: a relative symlink per path, pointing at the same path in
+// the primary checkout. A missing source becomes an empty directory there. A path that already
+// exists in the worktree is never replaced. A link git does not ignore is removed again and fails,
+// since it would show as a change in every task (a "dir/" pattern does not match a symlink).
+function linkWorktree(root, wt, links) {
+  return links.map((p) => {
+    const src = path.join(root, p);
+    const dst = path.join(wt, p);
+    const rel = path.relative(path.dirname(dst), src);
+    let existing = null;
+    try {
+      existing = fs.lstatSync(dst);
+    } catch {}
+    if (existing) {
+      const same = existing.isSymbolicLink() && path.resolve(path.dirname(dst), fs.readlinkSync(dst)) === src;
+      return same ? { path: p, ok: true, note: "already linked" } : { path: p, ok: false, note: "exists in the worktree; not replaced" };
+    }
+    let created = false;
+    if (!fs.existsSync(src)) {
+      fs.mkdirSync(src, { recursive: true });
+      created = true;
+    }
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.symlinkSync(rel, dst);
+    if (!tryGit(wt, "check-ignore", "-q", "--", p).ok) {
+      fs.unlinkSync(dst);
+      return { path: p, ok: false, note: `not ignored by git; add "${p}" to .gitignore (a "${p}/" pattern does not match a symlink)` };
+    }
+    return { path: p, ok: true, target: src, ...(created ? { created: true } : {}) };
+  });
 }
 
 // Copy gitignored files listed in .worktreeinclude, as Claude Code's default does.
