@@ -1,6 +1,6 @@
 {
   "name": "workbench",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "description": "Scoped tasks in their own git worktree with a plan, registered checks, a review bound to the exact tree with optional reviewers whose findings must be answered, and local, direct-push or pull-request delivery.",
   "author": {
     "name": "coadan",

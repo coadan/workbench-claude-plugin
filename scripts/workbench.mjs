@@ -123,9 +123,10 @@ function loadConfig(root) {
 }
 
 // The task files a reviewer may read besides the tree; its result goes stale when one of its inputs changes.
-const REVIEW_INPUTS = { plan: "plan.md", qa: "qa.md" };
+const REVIEW_INPUTS = { plan: "plan.md", qa: "qa.md", pr: "pr.md" };
+const DEFAULT_INPUTS = ["plan", "qa"];
 
-// hooks.review: { name, when?: [globs], inputs?: [plan, qa], command: [args] }; a reviewer runs when a changed file
+// hooks.review: { name, when?: [globs], inputs?: [plan, qa, pr], command: [args] }; a reviewer runs when a changed file
 // matches a glob.
 function reviewersOf(file, list) {
   for (const r of list) {
@@ -442,7 +443,9 @@ function cmdSync(ctx, task) {
   const open = openPrFor(task);
   if (!open) return { ...out, pr: null, note: [applied, "no open PR for this task; land opens it"].filter(Boolean).join("; ") };
   return withLock(ctx, () => {
-    const pr = updatePr(task, open, readPrMd(ctx, task));
+    const prMd = readPrMd(ctx, task);
+    if (task.prSynced !== prMd.hash) prReadersGate(ctx, task);
+    const pr = updatePr(task, open, prMd);
     writeTask(ctx, task);
     return { ...out, pr: pr.url, prAction: pr.action };
   });
@@ -663,7 +666,7 @@ const taskText = (ctx, task, file) => {
 // What a reviewer's result depends on: the tree, the base, the reviewer itself and the task files it reads (its
 // inputs; plan.md and qa.md unless it names fewer).
 function reviewKey(ctx, task, r, tree) {
-  const inputs = (r.inputs || Object.keys(REVIEW_INPUTS)).map((i) => [i, taskText(ctx, task, REVIEW_INPUTS[i])]);
+  const inputs = (r.inputs || DEFAULT_INPUTS).map((i) => [i, taskText(ctx, task, REVIEW_INPUTS[i])]);
   return sha256(JSON.stringify([tree, task.baseSha, r.name, r.command, r.when || null, inputs]));
 }
 
@@ -818,6 +821,7 @@ async function cmdReview(ctx, task, flags) {
         WORKBENCH_TREE: tree,
         WORKBENCH_PLAN: path.join(dir, "plan.md"),
         WORKBENCH_QA: path.join(dir, "qa.md"),
+        WORKBENCH_PR_FILE: path.join(dir, "pr.md"),
         WORKBENCH_RECEIPT: path.join(dir, "receipt.json"),
         WORKBENCH_CHANGED: changedFile,
         WORKBENCH_REVIEW_OUT: outFile,
@@ -869,6 +873,24 @@ function reviewGate(ctx, task, tree) {
     findings.push(...findingsOf(r.name, res));
   }
   if (!findings.length) return;
+  const open = openFindings(findings, answersIn(taskText(ctx, task, "review.md")));
+  if (open.length) fail(`answer every reviewer finding in review.md first:\n${open.map((o) => `  ${o.id}: ${o.why}`).join("\n")}`);
+}
+
+// sync's gate before a changed pr.md reaches the open PR: every matching reviewer that reads pr.md has a current
+// result, and its findings are answered, as land requires.
+function prReadersGate(ctx, task) {
+  if (!fs.existsSync(task.path)) return;
+  const readers = reviewersFor(ctx, task).list.filter((r) => r.inputs?.includes("pr"));
+  if (!readers.length) return;
+  const { tree } = checkedReceipt(ctx, task);
+  const findings = [];
+  for (const r of readers) {
+    const res = readResult(ctx, task, r.name);
+    if (!res || res.key !== reviewKey(ctx, task, r, tree)) fail(`pr.md changed since reviewer ${r.name} read it; run review before sync updates the PR`);
+    if (!res.ok) fail(`reviewer ${r.name} did not complete (${res.error}); fix the cause and run review`);
+    findings.push(...findingsOf(r.name, res));
+  }
   const open = openFindings(findings, answersIn(taskText(ctx, task, "review.md")));
   if (open.length) fail(`answer every reviewer finding in review.md first:\n${open.map((o) => `  ${o.id}: ${o.why}`).join("\n")}`);
 }

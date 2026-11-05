@@ -169,10 +169,10 @@ Task evidence lives under `<repo>/.workbench/tasks/<name>/` (`task.json`, `plan.
 |---|---|
 | `name` | The reviewer's name: lowercase letters, digits and dashes. Its findings are `<name>/<id>` |
 | `when` | Globs over the changed files (`*` and `?` within a path segment, `**` across them). The reviewer runs when one matches; without `when` it reviews every change |
-| `inputs` | The task files besides the tree the result depends on: `plan`, `qa`, or both (the default). A result goes stale when the tree, the base, the reviewer's entry or one of its inputs changes |
+| `inputs` | The task files besides the tree the result depends on: `plan`, `qa`, `pr` (the PR title and description), or any mix; `plan` and `qa` by default. A result goes stale when the tree, the base, the reviewer's entry or one of its inputs changes |
 | `command` | An argument array run in the task's worktree, without a shell. `{plugin}` in an argument is this plugin's directory |
 
-**The flow.** After `check` passes and the author has done QA (recording what they tried to break and what they saw in `qa.md`: `put qa`), `review` runs every reviewer whose `when` matches, all at once, and writes their findings into `review.md` between `<!-- workbench:reviewers -->` markers. A result bound to the same inputs is reused; `--fresh true` runs them again, and a reviewer that runs again drops the answers to its last run. Reviewers take minutes: run `review` in the background.
+**The flow.** After `check` passes and the author has done QA (recording what they tried to break and what they saw in `qa.md`: `put qa`), `review` runs every reviewer whose `when` matches, all at once, and writes their findings into `review.md` between `<!-- workbench:reviewers -->` markers. A result bound to the same inputs is reused; `--fresh true` runs them again, and a reviewer that runs again drops the answers to its last run. Reviewers take minutes: run `review` in the background. A reviewer with `pr` among its inputs also guards the PR text: `sync` sends a changed `pr.md` to the open PR only once that reviewer has a current result and its findings are answered.
 
 **Answers.** `land` refuses until every finding has an answer under `## Answers` in `review.md`, one line each, which `answer` writes:
 

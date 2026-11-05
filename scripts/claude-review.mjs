@@ -3,7 +3,7 @@
 //
 // Usage (as a hooks.review command; Workbench sets the WORKBENCH_* environment and runs it in the worktree):
 //   node {plugin}/scripts/claude-review.mjs --prompt <file> [--model <id>] [--effort <level>]
-//        [--with acceptance,diff,changed,qa,receipt,plan] [--max-diff <chars>]
+//        [--with acceptance,diff,changed,qa,receipt,plan,pr] [--max-diff <chars>]
 //        [--add-dir <dir>[,<dir>…]] [--include <file>[,<file>…]]
 //
 //   --prompt   the reviewer's instructions: an absolute path, or one relative to the repository root
@@ -117,6 +117,7 @@ const SECTIONS = {
   changed: () => ["Changed files", readIf(env("WORKBENCH_CHANGED")) || "(none)"],
   qa: () => ["The author's QA notes (qa.md)", readIf(process.env.WORKBENCH_QA) || "(no qa.md: the author recorded no QA)"],
   receipt: () => ["The checks that ran (receipt.json)", readIf(process.env.WORKBENCH_RECEIPT) || "(no receipt)"],
+  pr: () => ["The pull request's title and description (pr.md)", readIf(process.env.WORKBENCH_PR_FILE) || "(no pr.md yet)"],
 };
 
 function main() {

@@ -994,9 +994,49 @@ test("a reviewer whose inputs leave out qa keeps its result when only the QA not
   assert.throws(() => run(["land", "rv7", "--message", "feat: b"], dir), /blind's result is stale/);
 });
 
+test("a reviewer that reads pr.md goes stale when it changes; one that leaves it out keeps its result", async () => {
+  const dir = reviewRepo([{ ...reviewer("links", pass), inputs: ["pr"] }, reviewer("blind", pass)]);
+  const s = begin(dir, "rv8");
+  fs.writeFileSync(path.join(s.task.path, "b.txt"), "b\n");
+  run(["check", "rv8"], dir);
+  passReview(dir, "rv8");
+  writePr(dir, "rv8");
+  await run(["review", "rv8"], dir);
+  writePr(dir, "rv8", "feat: rv8", "Closes: the other thing.\n");
+  assert.throws(() => run(["land", "rv8", "--message", "feat: b"], dir), /links's result is stale/);
+  const r = await run(["review", "rv8"], dir);
+  assert.deepEqual(r.reviewers.map((x) => [x.name, x.cached]), [["links", false], ["blind", true]]);
+});
+
+test("sync holds a changed pr.md back from the open PR until the reviewers that read it are current", async () => {
+  const { dir, remote } = prRepo("me/");
+  const cfg = JSON.parse(fs.readFileSync(path.join(dir, ".git", "workbench.json"), "utf8"));
+  const blocking = { verdict: "fail", summary: "no", findings: [{ id: "k1", severity: "blocking", escalate: false, title: "wrong key", detail: "d", evidence: "e" }] };
+  const out = path.join(dir, "links.json");
+  fs.writeFileSync(out, JSON.stringify(pass));
+  const code = `const fs=require("fs");fs.writeFileSync(process.env.WORKBENCH_REVIEW_OUT, fs.readFileSync(${JSON.stringify(out)}));`;
+  cfg.hooks.review = [{ name: "links", inputs: ["pr"], command: ["node", "-e", code] }];
+  fs.writeFileSync(path.join(dir, ".git", "workbench.json"), JSON.stringify(cfg));
+  const s = begin(dir, "sp1");
+  fs.writeFileSync(path.join(s.task.path, "s.txt"), "1\n");
+  run(["check", "sp1"], dir);
+  passReview(dir, "sp1");
+  writePr(dir, "sp1");
+  await run(["review", "sp1"], dir);
+  run(["land", "sp1", "--message", "feat: sp1"], dir);
+  writePr(dir, "sp1", "feat: sp1, retitled", "Reworded.\n");
+  assert.throws(() => run(["sync"], s.task.path), /pr.md changed since reviewer links read it/);
+  fs.writeFileSync(out, JSON.stringify(blocking));
+  await run(["review", "sp1"], dir);
+  assert.throws(() => run(["sync"], s.task.path), /links\/k1/);
+  run(["answer", "sp1", "--id", "links/k1", "--kind", "human", "--text", "keep it as is"], dir);
+  assert.equal(run(["sync"], s.task.path).prAction, "updated");
+  assert.equal(forgeState().prs[`${remote}#me/sp1`].title, "feat: sp1, retitled");
+});
+
 test("a hooks.review entry with an unknown input, a bad name or no command is refused", () => {
   const bad = (entry) => () => run(["status"], repo({ mode: "local", hooks: { review: [entry] } }));
-  assert.throws(bad({ name: "x", inputs: ["review"], command: ["true"] }), /inputs is a list of plan, qa/);
+  assert.throws(bad({ name: "x", inputs: ["review"], command: ["true"] }), /inputs is a list of plan, qa, pr/);
   assert.throws(bad({ name: "Bad Name", command: ["true"] }), /hooks.review name/);
   assert.throws(bad({ name: "x", command: "true" }), /command must be a non-empty array/);
 });
