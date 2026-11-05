@@ -2,7 +2,7 @@
   "mode": "local",
   "hooks": {
     "check": [
-      { "name": "test", "command": ["node", "--test", "tests/workbench.test.mjs", "tests/app-worktrees.test.mjs"] }
+      { "name": "test", "command": ["node", "--test", "tests/workbench.test.mjs", "tests/app-worktrees.test.mjs", "tests/claude-review.test.mjs"] }
     ]
   }
 }

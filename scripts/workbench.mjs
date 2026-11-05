@@ -12,8 +12,14 @@
 //   start <name> [--base <ref>]   a new worktree and task <name>; its data goes in plan.md's front matter
 //   adopt [name]   make the current worktree task <name>
 //   check [name]                    run registered checks, write the receipt
+//   review [name] [--fresh true]    run the hooks.review reviewers that match the change on the checked tree;
+//                                   their findings go into review.md (answer each one before land)
+//   answer [name] --id <reviewer/id> --kind done|not-needed|human --text <text>
+//                                   record the answer to a reviewer's finding in review.md
+//   put plan|pr|qa|review [name]    write that task file from stdin
 //   land [name] --message <text> [--draft true]
-//                                   commit, verify receipt + review, deliver by mode
+//                                   commit, verify receipt + review, deliver by mode; the message may
+//                                   carry a body and trailers (one argument, newlines included)
 //                                   (pr: push, then open or update the PR from the task's pr.md; inside
 //                                   Claude Code, print the gh pr create command instead of opening it)
 //   land [name] --merged <sha>      after a PR merged: confirm, clean up and run hooks.merged; on a landed
@@ -25,7 +31,7 @@
 // Configuration: .workbench.json at the repository root (shared), or
 // .git/workbench.json (this clone only; never committed). The repository file wins.
 
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
@@ -75,7 +81,13 @@ function treeOf(cwd) {
     const index = tryGit(cwd, "rev-parse", "--path-format=absolute", "--git-path", "index").out;
     if (!index || !fs.existsSync(index)) return hash(fromHead);
     try {
-      return hash(() => fs.copyFileSync(index, idx));
+      // The copy keeps the index's mtime: git rechecks the content of an entry no older than its index (racily
+      // clean), and a fresh mtime would make a file rewritten in the same second at the same size look unchanged.
+      return hash(() => {
+        fs.copyFileSync(index, idx);
+        const st = fs.statSync(index);
+        fs.utimesSync(idx, st.atime, st.mtime);
+      });
     } catch {
       return hash(fromHead); // an index the copy cannot stand in for (a split index, say)
     }
@@ -102,10 +114,27 @@ function loadConfig(root) {
         prepare: raw.hooks?.prepare || [],
         check: raw.hooks?.check || [],
         merged: raw.hooks?.merged || [], // run once the task's change is on the base branch
+        review: reviewersOf(file, raw.hooks?.review || []),
       };
     }
   }
   return null;
+}
+
+// The task files a reviewer may read besides the tree; its result goes stale when one of its inputs changes.
+const REVIEW_INPUTS = { plan: "plan.md", qa: "qa.md" };
+
+// hooks.review: { name, when?: [globs], inputs?: [plan, qa], command: [args] }; a reviewer runs when a changed file
+// matches a glob.
+function reviewersOf(file, list) {
+  for (const r of list) {
+    if (!NAME.test(r.name || "")) fail(`${file}: hooks.review name ${JSON.stringify(r.name)}: lowercase letters, digits and dashes`);
+    if (!Array.isArray(r.command) || r.command.length === 0) fail(`${file}: hooks.review ${r.name}: command must be a non-empty array`);
+    if (r.when !== undefined && (!Array.isArray(r.when) || r.when.length === 0)) fail(`${file}: hooks.review ${r.name}: when must be a non-empty array of globs`);
+    if (r.inputs !== undefined && (!Array.isArray(r.inputs) || r.inputs.some((i) => !REVIEW_INPUTS[i]))) fail(`${file}: hooks.review ${r.name}: inputs is a list of ${Object.keys(REVIEW_INPUTS).join(", ")}`);
+  }
+  if (new Set(list.map((r) => r.name)).size !== list.length) fail(`${file}: hooks.review names must be unique`);
+  return list;
 }
 
 function ctxAt(root, cfg) {
@@ -211,7 +240,7 @@ function taskAt(ctx, cwd) {
   const here = real(top.out);
   for (const n of taskNames(ctx)) {
     const t = readTask(ctx, n);
-    if (real(t.path) === here) return t;
+    if (t.path && real(t.path) === here) return t; // a record with no worktree path matches nothing
   }
   return null;
 }
@@ -361,13 +390,17 @@ function parseReview(file) {
   return { tree: field("Tree"), base: field("Base"), result: field("Result") };
 }
 
-function outOfScope(task, cwd) {
+// The files the task changed against its base, untracked ones included, sorted.
+function changedFiles(task, cwd) {
   const changed = new Set();
-  const base = task.baseSha;
-  for (const line of tryGit(cwd, "diff", "--name-only", base).out.split("\n")) if (line) changed.add(line);
+  for (const line of tryGit(cwd, "diff", "--name-only", "--no-renames", task.baseSha).out.split("\n")) if (line) changed.add(line); // a move lists both paths
   for (const line of tryGit(cwd, "ls-files", "--others", "--exclude-standard").out.split("\n")) if (line) changed.add(line);
+  return [...changed].sort();
+}
+
+function outOfScope(task, cwd) {
   const inScope = (f) => task.scope.some((s) => s === "." || f === s || f.startsWith(s.replace(/\/?$/, "/")));
-  return [...changed].filter((f) => !inScope(f));
+  return changedFiles(task, cwd).filter((f) => !inScope(f));
 }
 
 // ---------------------------------------------------------------- commands
@@ -545,20 +578,326 @@ function cmdCheck(ctx, task) {
   return { receipt, log, review, note: receipt.changedByChecks ? "a check changed the tree; verification is void, re-run check" : undefined };
 }
 
-// Verify the receipt and the review are bound to the current tree and base.
-function gate(ctx, task) {
-  const dir = taskDir(ctx, task.name);
-  const rf = path.join(dir, "receipt.json");
+// The last receipt, when it passed and is bound to the current tree and base.
+function checkedReceipt(ctx, task) {
+  const rf = path.join(taskDir(ctx, task.name), "receipt.json");
   if (!fs.existsSync(rf)) fail("no receipt; run check");
   const receipt = JSON.parse(fs.readFileSync(rf, "utf8"));
   const tree = treeOf(task.path);
   if (!receipt.passed) fail("the last check did not pass; see check.log");
   if (receipt.tree !== tree) fail("the tree changed since the last check; run check again");
   if (receipt.base !== task.baseSha) fail("the base changed since the last check; run check again");
+  return { receipt, tree };
+}
+
+// Verify the receipt, the review and the reviewers are bound to the current tree and base.
+function gate(ctx, task) {
+  const dir = taskDir(ctx, task.name);
+  const { receipt, tree } = checkedReceipt(ctx, task);
   const review = parseReview(path.join(dir, "review.md"));
   if (review.tree !== tree || review.base !== task.baseSha) fail("review.md is not bound to the checked Tree and Base");
   if (review.result !== "pass") fail("review.md does not record Result: pass");
+  reviewGate(ctx, task, tree);
   return receipt;
+}
+
+// ---------------------------------------------------------------- reviewers
+
+const PLUGIN_ROOT = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
+const sha256 = (s) => crypto.createHash("sha256").update(s).digest("hex");
+
+// A glob over repository paths: * and ? stay within one path segment, ** crosses them.
+function globRe(glob) {
+  let re = "";
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    if (c === "*" && glob[i + 1] === "*") {
+      i++;
+      if (glob[i + 1] === "/") {
+        i++;
+        re += "(?:.*/)?";
+      } else re += ".*";
+    } else if (c === "*") re += "[^/]*";
+    else if (c === "?") re += "[^/]";
+    else re += c.replace(/[.+^${}()|[\]\\]/g, "\\$&");
+  }
+  return new RegExp(`^${re}$`);
+}
+
+// The reviewers whose when globs match a changed file; one without when reviews every change.
+function reviewersFor(ctx, task) {
+  if (!ctx.cfg.review.length) return { list: [], changed: [] };
+  const changed = changedFiles(task, task.path);
+  const list = ctx.cfg.review.filter((r) => !r.when || r.when.map(globRe).some((re) => changed.some((f) => re.test(f))));
+  return { list, changed };
+}
+
+const taskText = (ctx, task, file) => {
+  const f = path.join(taskDir(ctx, task.name), file);
+  return fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
+};
+
+// What a reviewer's result depends on: the tree, the base, the reviewer itself and the task files it reads (its
+// inputs; plan.md and qa.md unless it names fewer).
+function reviewKey(ctx, task, r, tree) {
+  const inputs = (r.inputs || Object.keys(REVIEW_INPUTS)).map((i) => [i, taskText(ctx, task, REVIEW_INPUTS[i])]);
+  return sha256(JSON.stringify([tree, task.baseSha, r.name, r.command, r.when || null, inputs]));
+}
+
+const resultFile = (ctx, task, name) => path.join(taskDir(ctx, task.name), "reviews", `${name}.json`);
+
+function readResult(ctx, task, name) {
+  const f = resultFile(ctx, task, name);
+  return fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : null;
+}
+
+// A reviewer's output: { verdict: pass|fail, summary, findings: [{ id, severity: blocking|recommendation,
+// escalate, title, detail, evidence }] }. Returns the error, or null.
+function invalidResult(out) {
+  if (!out || typeof out !== "object") return "the result is not a JSON object";
+  if (!["pass", "fail"].includes(out.verdict)) return "verdict must be pass or fail";
+  if (!Array.isArray(out.findings)) return "findings must be an array";
+  const ids = new Set();
+  for (const f of out.findings) {
+    if (!/^[A-Za-z0-9._-]+$/.test(f?.id || "")) return `finding id ${JSON.stringify(f?.id)}: letters, digits, dot, dash or underscore`;
+    if (ids.has(f.id)) return `finding id ${f.id} is repeated`;
+    ids.add(f.id);
+    if (!["blocking", "recommendation"].includes(f.severity)) return `finding ${f.id}: severity must be blocking or recommendation`;
+    if (typeof f.title !== "string" || !f.title.trim()) return `finding ${f.id}: title is required`;
+  }
+  return null;
+}
+
+// The findings that need an answer, as <reviewer>/<id>. A fail verdict without a blocking finding counts as one.
+function findingsOf(name, res) {
+  const list = res.findings.map((f) => ({ ...f, id: `${name}/${f.id}`, hard: f.severity === "blocking" || !!f.escalate }));
+  if (res.verdict === "fail" && !list.some((f) => f.severity === "blocking")) {
+    list.push({ id: `${name}/verdict`, severity: "blocking", escalate: false, title: res.summary || "the reviewer failed the change", hard: true });
+  }
+  return list;
+}
+
+const ANSWER_KINDS = ["done", "not-needed", "human"];
+const ANSWER = /^- ([a-z0-9][a-z0-9-]*\/[A-Za-z0-9._-]+): (done|not-needed|human): (\S.*)$/;
+
+// The lines under review.md's ## Answers heading: "- <reviewer>/<id>: done|not-needed|human: <text>". Only the heading
+// after the reviewers' block counts, so text a reviewer wrote into that block can never stand in for an answer.
+function answersIn(text) {
+  const out = new Map();
+  const end = text.lastIndexOf(MARK[1]);
+  if (end >= 0) text = text.slice(end + MARK[1].length);
+  const at = text.search(/^## Answers\s*$/m);
+  if (at < 0) return out;
+  const rest = text.slice(at).split("\n").slice(1);
+  for (const line of rest) {
+    if (/^## /.test(line)) break;
+    const m = line.match(ANSWER);
+    if (m) out.set(m[1], { kind: m[2], text: m[3] });
+  }
+  return out;
+}
+
+function openFindings(findings, answers) {
+  const open = [];
+  for (const f of findings) {
+    const a = answers.get(f.id);
+    if (!a) open.push({ id: f.id, why: "unanswered" });
+    else if (f.hard && a.kind !== "human") open.push({ id: f.id, why: "needs the user's answer (human:), or a fix that clears it on the next review" });
+  }
+  return open;
+}
+
+const MARK = ["<!-- workbench:reviewers -->", "<!-- /workbench:reviewers -->"];
+
+// A reviewer's text as it goes into review.md: one line, and never read as a heading, a list item or a marker.
+const oneLine = (s) => String(s ?? "").replace(/\s+/g, " ").replaceAll("<!--", "< !--").trim();
+
+function reviewerBlock(tree, results) {
+  const lines = [MARK[0], "## Reviewers", "", `Bound to tree ${tree}. Answer every finding under ## Answers as \`- <reviewer>/<id>: done|not-needed|human: <text>\` (the answer command writes it). A blocking or escalated finding needs \`human:\` with the user's own words, or a fix that clears it on the next review.`];
+  for (const [name, res] of results) {
+    lines.push("", `### ${name}: ${res.ok ? res.verdict : "did not complete"}`);
+    if (!res.ok) {
+      lines.push("", `> ${oneLine(res.error)}`);
+      continue;
+    }
+    if (res.summary) lines.push("", `> ${oneLine(res.summary)}`);
+    const list = findingsOf(name, res);
+    if (list.length) lines.push("");
+    for (const f of list) {
+      const tags = [f.severity, f.escalate && "escalate"].filter(Boolean).join(", ");
+      lines.push(`- ${f.id} (${tags}): ${oneLine(f.title)}`);
+      if (f.detail) lines.push(`  ${oneLine(f.detail)}`);
+      if (f.evidence) lines.push(`  Evidence: ${oneLine(f.evidence)}`);
+    }
+  }
+  lines.push(MARK[1]);
+  return lines.join("\n");
+}
+
+// Put the reviewers' block in review.md (replacing the last one), drop the answers to the reviewers that ran again,
+// and make sure it has an ## Answers section.
+function upsertReviewers(file, block, rerun) {
+  let text = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : "# Review\n";
+  const stale = (line) => rerun.some((n) => line.startsWith(`- ${n}/`) && ANSWER.test(line));
+  text = text.split("\n").filter((l) => !stale(l)).join("\n");
+  const a = text.indexOf(MARK[0]);
+  const b = text.indexOf(MARK[1]);
+  if (a >= 0 && b > a) text = text.slice(0, a) + block + text.slice(b + MARK[1].length);
+  else {
+    const at = text.search(/^## Answers\s*$/m);
+    text = at >= 0 ? `${text.slice(0, at)}${block}\n\n${text.slice(at)}` : `${text.replace(/\n*$/, "\n\n")}${block}\n`;
+  }
+  if (!/^## Answers\s*$/m.test(text)) text = `${text.replace(/\n*$/, "\n\n")}## Answers\n`;
+  fs.writeFileSync(file, text);
+}
+
+function runReviewer(cmd, cwd, env, log) {
+  return new Promise((resolve) => {
+    const t0 = Date.now();
+    const child = spawn(cmd[0], cmd.slice(1), { cwd, env: { ...process.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    let out = "";
+    child.stdout.on("data", (d) => (out += d));
+    child.stderr.on("data", (d) => (out += d));
+    child.on("error", (e) => (out += `${e}\n`));
+    child.on("close", (code) => {
+      fs.writeFileSync(log, `$ ${cmd.join(" ")}\n${out}`);
+      resolve({ exit: code, ms: Date.now() - t0 });
+    });
+  });
+}
+
+// Run the reviewers that match the change, all at once, on the checked tree. A result already bound to the same
+// inputs is reused unless --fresh true.
+async function cmdReview(ctx, task, flags) {
+  if (!fs.existsSync(task.path)) fail(`task ${task.name} has no worktree`);
+  const { tree } = checkedReceipt(ctx, task);
+  const { list, changed } = reviewersFor(ctx, task);
+  const dir = taskDir(ctx, task.name);
+  if (!list.length) return { reviewers: [], note: ctx.cfg.review.length ? "no reviewer's when matches this change" : "no hooks.review registered" };
+  const rdir = path.join(dir, "reviews");
+  fs.mkdirSync(rdir, { recursive: true });
+  const changedFile = path.join(rdir, "changed.txt");
+  fs.writeFileSync(changedFile, changed.map((f) => `${f}\n`).join(""));
+  const done = await Promise.all(
+    list.map(async (r) => {
+      const key = reviewKey(ctx, task, r, tree);
+      const prior = readResult(ctx, task, r.name);
+      if (prior?.key === key && prior.ok && flags.fresh !== "true") return [r.name, prior, true];
+      const outFile = path.join(rdir, `${r.name}.out.json`);
+      fs.rmSync(outFile, { force: true });
+      const env = {
+        WORKBENCH_REVIEWER: r.name,
+        WORKBENCH_TASK: task.name,
+        WORKBENCH_TASK_DIR: dir,
+        WORKBENCH_ROOT: ctx.root,
+        WORKBENCH_WORKTREE: task.path,
+        WORKBENCH_BASE: task.baseSha,
+        WORKBENCH_TREE: tree,
+        WORKBENCH_PLAN: path.join(dir, "plan.md"),
+        WORKBENCH_QA: path.join(dir, "qa.md"),
+        WORKBENCH_RECEIPT: path.join(dir, "receipt.json"),
+        WORKBENCH_CHANGED: changedFile,
+        WORKBENCH_REVIEW_OUT: outFile,
+      };
+      const cmd = r.command.map((a) => a.replaceAll("{plugin}", PLUGIN_ROOT));
+      const ran = await runReviewer(cmd, task.path, env, path.join(rdir, `${r.name}.log`));
+      let res = { key, name: r.name, tree, exit: ran.exit, ms: ran.ms, at: new Date().toISOString() };
+      let out = null;
+      try {
+        out = JSON.parse(fs.readFileSync(outFile, "utf8"));
+      } catch {}
+      const error = ran.exit !== 0 ? `exited ${ran.exit} (see reviews/${r.name}.log)` : !out ? "wrote no JSON to WORKBENCH_REVIEW_OUT" : invalidResult(out);
+      if (error) res = { ...res, ok: false, error };
+      else res = { ...res, ok: true, verdict: out.verdict, summary: String(out.summary || ""), findings: out.findings.map((f) => ({ ...f, escalate: !!f.escalate })) };
+      fs.writeFileSync(resultFile(ctx, task, r.name), JSON.stringify(res, null, 2) + "\n");
+      return [r.name, res, false];
+    }),
+  );
+  const review = path.join(dir, "review.md");
+  // A reviewer that ran again may reuse an id for another finding, so the answers to its last run go.
+  upsertReviewers(review, reviewerBlock(tree, done.map(([n, res]) => [n, res])), done.filter(([, , cached]) => !cached).map(([n]) => n));
+  const findings = done.filter(([, res]) => res.ok).flatMap(([n, res]) => findingsOf(n, res));
+  const answers = answersIn(fs.readFileSync(review, "utf8"));
+  const escalations = findings.filter((f) => f.escalate).map((f) => ({ id: f.id, title: f.title, detail: f.detail }));
+  const failed = done.filter(([, res]) => !res.ok).map(([n]) => n);
+  const notes = [];
+  if (failed.length) notes.push(`${failed.join(", ")} did not complete; fix the cause and run review again`);
+  if (escalations.length) notes.push("ask the user about each escalation, one at a time with your recommendation, and record their answer with answer --kind human");
+  if (findings.length) notes.push("answer every finding with the answer command: done (fixed; a blocking one must clear on the next review), not-needed (with the reason), or human (the user's words)");
+  return {
+    reviewers: done.map(([n, res, cached]) => ({ name: n, ok: res.ok, cached, ...(res.ok ? { verdict: res.verdict, findings: res.findings.length } : { error: res.error }) })),
+    escalations,
+    open: openFindings(findings, answers).map((o) => o.id),
+    review,
+    ...(notes.length && { note: notes.join("; ") }),
+  };
+}
+
+// land's reviewer gate: every matching reviewer completed on this tree, base, plan and QA notes, and every
+// finding is answered (a blocking or escalated one by the user).
+function reviewGate(ctx, task, tree) {
+  const { list } = reviewersFor(ctx, task);
+  const findings = [];
+  for (const r of list) {
+    const res = readResult(ctx, task, r.name);
+    if (!res) fail(`reviewer ${r.name} has not run on this change; run review`);
+    if (res.key !== reviewKey(ctx, task, r, tree)) fail(`reviewer ${r.name}'s result is stale (the tree, the base, the reviewer or one of its inputs changed); run review`);
+    if (!res.ok) fail(`reviewer ${r.name} did not complete (${res.error}); fix the cause and run review`);
+    findings.push(...findingsOf(r.name, res));
+  }
+  if (!findings.length) return;
+  const open = openFindings(findings, answersIn(taskText(ctx, task, "review.md")));
+  if (open.length) fail(`answer every reviewer finding in review.md first:\n${open.map((o) => `  ${o.id}: ${o.why}`).join("\n")}`);
+}
+
+// Record an answer under review.md's ## Answers, replacing an earlier answer to the same finding.
+function cmdAnswer(ctx, task, flags) {
+  if (!/^[a-z0-9][a-z0-9-]*\/[A-Za-z0-9._-]+$/.test(flags.id || "")) fail("--id <reviewer>/<finding id>, as review.md lists it");
+  if (!ANSWER_KINDS.includes(flags.kind)) fail(`--kind ${ANSWER_KINDS.join(", ")}`);
+  const text = String(flags.text || "").replace(/\s*\n\s*/g, " ").trim();
+  if (!text) fail("--text: what was done, why it is not needed, or the user's own words");
+  return withLock(ctx, () => {
+    const file = path.join(taskDir(ctx, task.name), "review.md");
+    if (!fs.existsSync(file)) fail("no review.md; run check");
+    let body = fs.readFileSync(file, "utf8");
+    if (!/^## Answers\s*$/m.test(body)) body = `${body.replace(/\n*$/, "\n\n")}## Answers\n`;
+    const lines = body.split("\n");
+    const start = lines.findIndex((l) => /^## Answers\s*$/.test(l));
+    let end = lines.findIndex((l, i) => i > start && /^## /.test(l));
+    if (end < 0) end = lines.length;
+    const line = `- ${flags.id}: ${flags.kind}: ${text}`;
+    const prior = lines.findIndex((l, i) => i > start && i < end && l.startsWith(`- ${flags.id}: `));
+    if (prior >= 0) lines[prior] = line;
+    else {
+      let at = end;
+      while (at > start + 1 && lines[at - 1].trim() === "") at--;
+      lines.splice(at, 0, ...(at === start + 1 ? ["", line] : [line]));
+    }
+    fs.writeFileSync(file, lines.join("\n").replace(/\n*$/, "\n"));
+    return { review: file, answered: flags.id, kind: flags.kind };
+  });
+}
+
+// put: write a task file from stdin, for agents whose file tools may not write outside their worktree.
+const PUT = { plan: "plan.md", pr: "pr.md", qa: "qa.md", review: "review.md" };
+
+function cmdPut(ctx, task, kind, text) {
+  if (!PUT[kind]) fail(`put plan, pr, qa or review`);
+  return withLock(ctx, () => {
+    const file = path.join(taskDir(ctx, task.name), PUT[kind]);
+    const prior = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+    fs.writeFileSync(file, text);
+    if (kind === "plan") {
+      try {
+        withPlan(ctx, task);
+      } catch (e) {
+        if (prior === null) fs.rmSync(file, { force: true });
+        else fs.writeFileSync(file, prior);
+        throw e;
+      }
+    }
+    return { wrote: file, bytes: Buffer.byteLength(text), ...(kind === "plan" && { note: "run sync to apply the front matter" }) };
+  });
 }
 
 // Bring a moved base into the task branch. Returns true when it moved.
@@ -868,6 +1207,7 @@ function cmdContext(cwd) {
       receipt ? `Last check: ${receipt.passed ? "passed" : "failed"} (${receipt.checks.map((c) => `${c.name} ${c.ok ? "ok" : "FAIL"}`).join(", ")}).` : "No check has run yet.",
       "Work only in this worktree and within the plan's scope. Before finishing: run the workbench check, review the full diff into review.md (Result: pass only when acceptance is proved), and land only when the user or repository policy authorises it.",
     );
+    if (cfg.review.length) lines.push(`Reviewers (hooks.review): ${cfg.review.map((r) => r.name).join(", ")}. After check and your QA (record what you tried to break and what you saw: put qa), run review (in the background: it takes minutes), then answer every finding with answer; ask the user about each escalation, with your recommendation.`);
     if ([PLACEHOLDER(t.name), LEGACY_PLACEHOLDER(t.name)].includes(withPlanOrTask(ctx, t).objective)) lines.push("plan.md's front matter still has the placeholder objective: write the type, objective and scope there, then run sync (the branch follows the type).");
     if (plan) lines.push("", "plan.md:", plan.length > 1500 ? plan.slice(0, 1500) + "\n…" : plan);
   }
@@ -941,7 +1281,7 @@ function acrossRepos(cwd, repos, fn) {
   return out;
 }
 
-export function run(argv, cwd = process.cwd()) {
+export function run(argv, cwd = process.cwd(), io = {}) {
   const { cmd, args, flags } = parse(argv);
   // Siblings know the task by name only; a name resolved from cwd carries over.
   const named = () => args[0] || (flags.repo.length ? resolveTask(ctxFor(cwd), undefined, cwd).name : undefined);
@@ -1014,6 +1354,20 @@ export function run(argv, cwd = process.cwd()) {
     }
     case "abandon":
       return each(cmdAbandon);
+    case "review": {
+      if (flags.repo.length) fail("review runs in one repository at a time; run it in each task's worktree");
+      const ctx = ctxFor(cwd);
+      return cmdReview(ctx, resolveTask(ctx, args[0], cwd), flags);
+    }
+    case "answer": {
+      const ctx = ctxFor(cwd);
+      return cmdAnswer(ctx, resolveTask(ctx, args[0], cwd), flags);
+    }
+    case "put": {
+      const ctx = ctxFor(cwd);
+      if (!PUT[args[0]]) fail("put plan, pr, qa or review");
+      return cmdPut(ctx, resolveTask(ctx, args[1], cwd), args[0], io.stdin ?? fs.readFileSync(0, "utf8"));
+    }
     default:
       fail(`unknown command ${cmd}; run --help for the commands`);
   }
@@ -1027,7 +1381,7 @@ function usage() {
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url))) {
   try {
-    const out = run(process.argv.slice(2));
+    const out = await run(process.argv.slice(2));
     if (typeof out === "string") {
       if (out) console.log(out);
     } else console.log(JSON.stringify(out, null, 2));

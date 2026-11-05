@@ -5,7 +5,7 @@ This is the Claude Code version of [workbench-codex-plugin](https://github.com/c
 - the same branch, `<type>/<name>`, in every repository it spans;
 - a plan whose front matter is the task's data (type, objective, scope), applied by `sync`;
 - the repository's own checks;
-- a review bound to a hash of the exact tree it approves.
+- a review bound to a hash of the exact tree it approves, with optional reviewers (Claude Code sessions or any command) whose every finding must be answered before it lands.
 
 Delivery follows the repository's policy: merge locally, push to the base branch, or push a branch for a pull request. Once a branch is pushed, the Claude desktop app owns its PR. It binds the PR to the session, shows its state, and runs Auto-fix on review comments and CI. The plugin needs Node.js 20+ and git, and has no dependencies.
 
@@ -69,6 +69,7 @@ Put one of these files in the repository:
 | `integrate` | How a moved base enters a task branch: `merge` (default) or `rebase` |
 | `hooks.prepare` | Commands run in a new worktree. A failure keeps the worktree for diagnosis |
 | `hooks.check` | Commands that verify a task. A check that changes files voids verification |
+| `hooks.review` | Reviewers run by `review` on the checked tree; see [Reviewers](#reviewers) |
 | `hooks.merged` | Commands run in the primary checkout once a task's change is on the base branch: at `land --merged` in pr mode, at `land` in local and direct mode. They get `WORKBENCH_TASK`, `WORKBENCH_TASK_DIR`, `WORKBENCH_BRANCH`, `WORKBENCH_BASE`, `WORKBENCH_MERGED` (the commit on the base) and `WORKBENCH_PR` (the PR's URL, or empty), and log to `merged.log`. The task is landed whatever they answer; `land <name> --merged <sha>` runs them again, so they must be safe to run twice |
 
 Commands are argument arrays and run without a shell.
@@ -106,13 +107,16 @@ scope:
 | `start <name> [--base <ref>]` | Creates the worktree `.claude/worktrees/<name>` on branch `<branchPrefix><name>`, writes `plan.md` with its front matter, runs the prepare hooks. An explicit `--base` skips the fetch |
 | `adopt [name]` | Run inside the worktree Claude Code put the session in (the desktop app names it `.claude/worktrees/<random>` on `<app prefix>/<random>`). Registers it as task `<name>`, which defaults to the directory name, writes `plan.md` with its front matter and runs the prepare hooks in place. A task an earlier version's hook made under a random name is renamed instead. An unpushed branch becomes `<branchPrefix><name>` (or `<type>/<name>` when the plan already names a type); one pushed under its own name keeps it, so adopt before the first push. A plan still at its template is rewritten |
 | `check [name]` | Runs the checks and writes `check.log` and `receipt.json` (tree hash, base, results, files out of scope), plus a `review.md` template |
-| `land [name] --message <text> [--draft true]` | Applies `plan.md` as `sync` does. Requires a passing receipt and `review.md` (`Result: pass`) bound to the current tree and base. Then commits (through the repository's hooks), integrates a moved base, and delivers by mode. A commit hook that changes files (a formatter) stops it at `changed-by-hooks`, the commit kept, for check and review again. In `local` mode the primary checkout must have the base branch checked out. In `pr` mode it pushes the branch, then opens the PR from the task's `pr.md` or, when the PR is already open, updates it if `pr.md` changed. Inside Claude Code (`CLAUDECODE=1`) it opens no PR and returns `prAction: printed` with `prCommand`, the `gh pr create` command for the agent to run (see [Sessions and pull requests](#sessions-and-pull-requests)). It records state `pushed`. PRs open ready for review unless `--draft true` is given. Run it again for every later round |
+| `review [name] [--fresh true]` | Runs the `hooks.review` reviewers whose `when` matches the change, on a tree whose check passed, and writes their findings into `review.md`. Returns each reviewer's verdict, the escalations and the findings still open |
+| `answer [name] --id <reviewer/id> --kind done\|not-needed\|human --text <text>` | Records the answer to a finding under `## Answers` in `review.md`, replacing an earlier one |
+| `put plan\|pr\|qa\|review [name]` | Writes that task file from stdin, for an agent whose file tools may not write outside its worktree. A plan with a front matter `sync` would refuse is not kept |
+| `land [name] --message <text> [--draft true]` | Applies `plan.md` as `sync` does. Requires a passing receipt and `review.md` (`Result: pass`) bound to the current tree and base, and, when reviewers are registered, a current result from each matching one with every finding answered. The message may carry a body and trailers (one argument, newlines included). Then commits (through the repository's hooks), integrates a moved base, and delivers by mode. A commit hook that changes files (a formatter) stops it at `changed-by-hooks`, the commit kept, for check and review again. In `local` mode the primary checkout must have the base branch checked out. In `pr` mode it pushes the branch, then opens the PR from the task's `pr.md` or, when the PR is already open, updates it if `pr.md` changed. Inside Claude Code (`CLAUDECODE=1`) it opens no PR and returns `prAction: printed` with `prCommand`, the `gh pr create` command for the agent to run (see [Sessions and pull requests](#sessions-and-pull-requests)). It records state `pushed`. PRs open ready for review unless `--draft true` is given. Run it again for every later round |
 | `land [name] --merged <sha>` | After a PR merges: confirms the merge against the PR branch's last pushed state (comparing patches for a squash or rebase merge), records the PR's URL if no land or sync has yet, removes the worktree and runs `hooks.merged`; on a landed task, runs `hooks.merged` again for that merge |
 | `abandon <name>` | Removes a clean worktree (if it still exists) and keeps the evidence and the branch |
 
 Without a name, a command acts on the task whose worktree contains the current directory.
 
-Task evidence lives under `<repo>/.workbench/tasks/<name>/` (`task.json`, `plan.md`, `receipt.json`, `review.md`, `pr.md`, `pr-body.md` for a printed `gh pr create`, the logs); `task.json` records the worktree's path and the PR's URL. The engine adds `.workbench/` and `.claude/worktrees/` to `.git/info/exclude`. A lock file serialises operations between cooperating agents. Tasks from earlier versions, whose worktree is at `.workbench/tasks/<name>/repo`, keep working as they are.
+Task evidence lives under `<repo>/.workbench/tasks/<name>/` (`task.json`, `plan.md`, `receipt.json`, `review.md`, `qa.md`, `reviews/`, `pr.md`, `pr-body.md` for a printed `gh pr create`, the logs); `task.json` records the worktree's path and the PR's URL. The engine adds `.workbench/` and `.claude/worktrees/` to `.git/info/exclude`. A lock file serialises operations between cooperating agents. Tasks from earlier versions, whose worktree is at `.workbench/tasks/<name>/repo`, keep working as they are.
 
 ### One feature across repositories
 
@@ -125,6 +129,75 @@ Task evidence lives under `<repo>/.workbench/tasks/<name>/` (`task.json`, `plan.
 | `sync --repo ../app` | Refuses when the repositories' plans name different types; otherwise applies each repository's own plan |
 | `status`, `check`, `abandon` with `--repo` | Run in each one |
 | `land --message <text> --repo ../app` | The concerted push: every repository's receipt and review must pass first, so a failing one stops all of them before anything is committed. Then every repository commits and brings in what moved before any of them pushes; one that must be checked again (`base-moved`, `branch-moved`) stops the push for all |
+
+## Reviewers
+
+`hooks.review` lets a repository put reviewers between `check` and `land`: commands that read the task's change and return a verdict with findings. The engine stays neutral about who reviews; the plugin ships a runner for Claude Code reviewers and two generic prompts, and a repository adds its own prompts beside them.
+
+```json
+{
+  "hooks": {
+    "review": [
+      {
+        "name": "task",
+        "inputs": ["plan"],
+        "command": ["node", "{plugin}/scripts/claude-review.mjs", "--prompt", "{plugin}/reviewers/task.md",
+                    "--model", "claude-sonnet-5-5", "--effort", "xhigh"]
+      },
+      {
+        "name": "qa",
+        "command": ["node", "{plugin}/scripts/claude-review.mjs", "--prompt", "{plugin}/reviewers/qa.md",
+                    "--with", "acceptance,changed,qa,receipt", "--model", "claude-sonnet-5-5", "--effort", "xhigh"]
+      },
+      {
+        "name": "api",
+        "when": ["api/**", "**/*.proto"],
+        "inputs": ["plan"],
+        "command": ["node", "{plugin}/scripts/claude-review.mjs", "--prompt", ".workbench/reviewers/api.md",
+                    "--model", "claude-opus-5-5", "--effort", "xhigh"]
+      }
+    ]
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `name` | The reviewer's name: lowercase letters, digits and dashes. Its findings are `<name>/<id>` |
+| `when` | Globs over the changed files (`*` and `?` within a path segment, `**` across them). The reviewer runs when one matches; without `when` it reviews every change |
+| `inputs` | The task files besides the tree the result depends on: `plan`, `qa`, or both (the default). A result goes stale when the tree, the base, the reviewer's entry or one of its inputs changes |
+| `command` | An argument array run in the task's worktree, without a shell. `{plugin}` in an argument is this plugin's directory |
+
+**The flow.** After `check` passes and the author has done QA (recording what they tried to break and what they saw in `qa.md`: `put qa`), `review` runs every reviewer whose `when` matches, all at once, and writes their findings into `review.md` between `<!-- workbench:reviewers -->` markers. A result bound to the same inputs is reused; `--fresh true` runs them again, and a reviewer that runs again drops the answers to its last run. Reviewers take minutes: run `review` in the background.
+
+**Answers.** `land` refuses until every finding has an answer under `## Answers` in `review.md`, one line each, which `answer` writes:
+
+```markdown
+- task/F1: done: renamed the flag and updated its test
+- task/F2: not-needed: the caller already validates the input (api/handler.go:41)
+- qa/F1: human: user: "element validation is out of scope for this task"
+```
+
+A blocking finding, or one the reviewer marked `escalate`, needs `human:` with the user's own words, or a fix that clears it when `review` runs again. `review` lists the escalations: the agent asks the user about each one, with its recommendation, and records the answer. A fail verdict with no blocking finding counts as one finding, `<name>/verdict`. A reviewer that exits non-zero or writes no valid result blocks `land` until it completes.
+
+**The reviewer contract.** The engine runs each command with:
+
+| Variable | Value |
+|---|---|
+| `WORKBENCH_REVIEWER`, `WORKBENCH_TASK` | The reviewer's and the task's names |
+| `WORKBENCH_ROOT`, `WORKBENCH_WORKTREE`, `WORKBENCH_TASK_DIR` | The primary checkout, the task's worktree (the command's directory), the task's evidence directory |
+| `WORKBENCH_BASE`, `WORKBENCH_TREE` | The base commit and the checked tree; `git diff $WORKBENCH_BASE $WORKBENCH_TREE` is the change, untracked files included |
+| `WORKBENCH_PLAN`, `WORKBENCH_QA`, `WORKBENCH_RECEIPT`, `WORKBENCH_CHANGED` | `plan.md`, `qa.md` (it may not exist), `receipt.json`, and a file listing the changed paths |
+| `WORKBENCH_REVIEW_OUT` | Where to write the result |
+
+The result is JSON: `{ "verdict": "pass" | "fail", "summary": "…", "findings": [{ "id": "F1", "severity": "blocking" | "recommendation", "escalate": false, "title": "…", "detail": "…", "evidence": "file:line" }] }`. Output and errors go to `reviews/<name>.log`, the result to `reviews/<name>.json`.
+
+**The Claude runner.** `scripts/claude-review.mjs` runs `claude -p` restricted to Read, Grep and Glob inside the worktree, with no settings files, MCP servers or saved session, and asks for that JSON by schema. `--prompt` is the reviewer's instructions (absolute, or relative to the repository root); `--model` and `--effort` pass through; `--with` picks what it is given from `acceptance` (the plan's objective and Acceptance, never its Steps), `plan`, `diff`, `changed`, `qa` and `receipt` (default `acceptance,diff`); `--max-diff` cuts a long diff (default 300000 characters). It never gives the author's `review.md`. The two shipped prompts:
+
+- `reviewers/task.md`: a blind technical review of the change against its acceptance: correctness, tests, scope and safety.
+- `reviewers/qa.md`: a check that the author did QA and recorded evidence for it. It does no QA itself; each gap is a blocking finding that tells the implementer what to try and record.
+
+A repository's own reviewers (its architecture rules, its cross-repository coverage) keep their prompts in the repository, or in `.workbench/` with a `.git/workbench.json` policy to keep them out of history.
 
 ## Pull request descriptions: pr.md
 
@@ -146,7 +219,7 @@ In `pr` mode, `pr.md` beside `plan.md` is the source of the PR's title and descr
 
 A PR usually comes back with review comments, automated or human, and CI failures. Each round goes the same way:
 1. Fix the code in the task's worktree. Auto-fix does the same when it is on.
-2. Run `check`, then re-record the review in `review.md`.
+2. Run `check`, then re-record the review in `review.md` (and run `review` again when reviewers are registered).
 3. Run `land --message …` again. It commits, pushes and syncs `pr.md`.
 
 If the PR branch has commits the worktree lacks, `land` merges them in first and stops at `branch-moved` with check and review to do again. Such commits come from a reviewer's suggestion committed on the forge, or from fixes pushed from another session.

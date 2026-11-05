@@ -19,6 +19,7 @@ Run `inspect`. The configuration is `.workbench.json` at the repository root (sh
   A remote existing does not by itself mean PR mode. If the policy is not stated, ask.
 - **`hooks.prepare`:** commands run in a new worktree.
 - **`hooks.check`:** commands that verify it.
+- **`hooks.review`:** reviewers `review` runs on the checked tree, each when a changed file matches its `when` globs (see "Reviewers").
 - **`hooks.merged`:** commands run in the primary checkout once the task's change is on the base branch (at `land --merged` in pr mode, at `land` in local and direct mode), with `WORKBENCH_TASK`, `WORKBENCH_TASK_DIR`, `WORKBENCH_BRANCH`, `WORKBENCH_BASE`, `WORKBENCH_MERGED` and `WORKBENCH_PR` set; output in `merged.log`. A repository uses them to act on a merge, such as moving its tracker's issues.
 
 Commands are argument arrays, run without a shell. Add `branchPrefix` (a task's branch prefix while its plan names no type; default `claude/`), `branch`, `remote` and `integrate` (`merge` or `rebase`) as the repository requires; a repository that forbids rebase uses `merge`.
@@ -42,14 +43,21 @@ Commands are argument arrays, run without a shell. Add `branchPrefix` (a task's 
    For a feature that spans repositories, give each repository its own desktop-app worktree session that adopts the same `<name>` (see "Pull requests belong to the app"). For local-only work, `--repo <path>` on `adopt` or `start` creates the sibling task in one go (for example `--repo ../app`). Either way, `status`, `check` and `land` take `--repo` to act on every repository.
 4. **Implement within scope.** The receipt lists files changed outside scope.
 5. **Check.** Run `check`. It runs every registered check, writes `check.log` and `receipt.json`, and binds the receipt to a hash of the whole tree. A check that changes files voids verification.
-6. **Review.** Read the full diff (`git -C <worktree> diff <baseSha>` plus untracked files). Then edit `review.md`: keep its `Tree:` and `Base:` lines, set `Result: pass` only when the acceptance items are proved, and record the findings, resolutions and limitations. Any later change to the tree requires `check` and review again.
+6. **QA.** Try to break what you built beyond the checks, and record what you tried and what you saw, with the evidence, in the task's `qa.md` (`put qa` reads it from stdin).
+7. **Review.** Read the full diff (`git -C <worktree> diff <baseSha>` plus untracked files). Then edit `review.md` (or `put review`): keep its `Tree:` and `Base:` lines, set `Result: pass` only when the acceptance items are proved, and record the findings, resolutions and limitations. Any later change to the tree requires `check` and review again.
+8. **Reviewers.** When the policy registers `hooks.review`, run `review` (in the background: it takes minutes). Answer every finding with `answer --id <reviewer/id> --kind done|not-needed|human --text <text>`: `done` for a fix, `not-needed` with the reason, `human` with the user's own words. A blocking finding needs a fix that clears it on the next `review`, or the user's answer. For each escalation `review` lists, ask the user, one at a time, with your recommendation, and record their words with `--kind human`; never answer an escalation yourself. A change to the tree, `plan.md` or `qa.md` makes the affected results stale: `check` and `review` again.
+
+The task files live in the primary checkout's `.workbench/tasks/<name>/`. Where your file tools may not write outside the worktree, write them with `put plan|pr|qa|review` (stdin).
 
 ## Deliver
 
 Run `land --message "<conventional commit subject>"` only when the user or the repository policy authorises that commit and push. The engine refuses to land unless:
 - the receipt passed;
 - the receipt and `review.md` are bound to the current tree and base;
-- `review.md` says `Result: pass`.
+- `review.md` says `Result: pass`;
+- every registered reviewer whose `when` matches has a current result, and every finding is answered (blocking and escalated ones by the user).
+
+`--message` may carry a body and trailers: pass them in the one argument, newlines included.
 
 It commits through the repository's hooks and never bypasses them; a hook that changes files stops it at `changed-by-hooks`, for check and review again. If the base has moved, it integrates the base and asks for check and review again.
 

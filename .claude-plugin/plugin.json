@@ -1,7 +1,7 @@
 {
   "name": "workbench",
-  "version": "0.2.0",
-  "description": "Scoped tasks in their own git worktree with a plan, registered checks, a review bound to the exact tree, and local, direct-push or pull-request delivery.",
+  "version": "0.3.0",
+  "description": "Scoped tasks in their own git worktree with a plan, registered checks, a review bound to the exact tree with optional reviewers whose findings must be answered, and local, direct-push or pull-request delivery.",
   "author": {
     "name": "coadan",
     "url": "https://github.com/coadan"
