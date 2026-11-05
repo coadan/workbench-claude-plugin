@@ -21,6 +21,7 @@ Run `inspect`. The configuration is `.workbench.json` at the repository root (sh
 - **`hooks.check`:** commands that verify it.
 - **`hooks.review`:** reviewers `review` runs on the checked tree, each when a changed file matches its `when` globs (see "Reviewers").
 - **`hooks.merged`:** commands run in the primary checkout once the task's change is on the base branch (at `land --merged` in pr mode, at `land` in local and direct mode), with `WORKBENCH_TASK`, `WORKBENCH_TASK_DIR`, `WORKBENCH_BRANCH`, `WORKBENCH_BASE`, `WORKBENCH_MERGED` and `WORKBENCH_PR` set; output in `merged.log`. A repository uses them to act on a merge, such as moving its tracker's issues.
+- **`links`** (optional): git-ignored paths every new worktree gets as symlinks into the primary checkout (shared notes, caches). Ignore each with a pattern without a trailing slash (`notes`, not `notes/`); a link git does not ignore fails setup.
 
 Commands are argument arrays, run without a shell. Add `branchPrefix` (a task's branch prefix while its plan names no type; default `claude/`), `branch`, `remote` and `integrate` (`merge` or `rebase`) as the repository requires; a repository that forbids rebase uses `merge`.
 

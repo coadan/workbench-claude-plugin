@@ -54,6 +54,7 @@ Put one of these files in the repository:
   "remote": "origin",
   "branchPrefix": "docs/",
   "integrate": "merge",
+  "links": ["notes"],
   "hooks": {
     "prepare": [{ "name": "deps", "command": ["npm", "ci"] }],
     "check": [{ "name": "test", "command": ["npm", "test"] }]
@@ -67,12 +68,15 @@ Put one of these files in the repository:
 | `branch`, `remote` | The base branch and its remote. Defaults: `main`, `origin` |
 | `branchPrefix` | Prefix for a task's branch while its plan names no type. Default: `claude/` |
 | `integrate` | How a moved base enters a task branch: `merge` (default) or `rebase` |
+| `links` | Git-ignored paths, relative to the root, that every new worktree gets as a relative symlink to the same path in the primary checkout, so notes and caches are shared instead of copied. Made on `start` and `adopt`, before the prepare hooks. A missing source becomes an empty directory. A path already in the worktree is never replaced. Each path must be ignored by a pattern without a trailing slash (`notes`, not `notes/`), because git does not match a `dir/` pattern against a symlink; a link git does not ignore fails setup like a prepare hook. Removing a worktree removes its links, never their targets |
 | `hooks.prepare` | Commands run in a new worktree. A failure keeps the worktree for diagnosis |
 | `hooks.check` | Commands that verify a task. A check that changes files voids verification |
 | `hooks.review` | Reviewers run by `review` on the checked tree; see [Reviewers](#reviewers) |
 | `hooks.merged` | Commands run in the primary checkout once a task's change is on the base branch: at `land --merged` in pr mode, at `land` in local and direct mode. They get `WORKBENCH_TASK`, `WORKBENCH_TASK_DIR`, `WORKBENCH_BRANCH`, `WORKBENCH_BASE`, `WORKBENCH_MERGED` (the commit on the base) and `WORKBENCH_PR` (the PR's URL, or empty), and log to `merged.log`. The task is landed whatever they answer; `land <name> --merged <sha>` runs them again, so they must be safe to run twice |
 
 Commands are argument arrays and run without a shell.
+
+A worktree that contains submodules is removed with `git worktree remove --force` once `land` or `abandon` has found it clean, since git refuses to remove such a worktree otherwise. The clean check covers changes inside submodules too.
 
 ## The task's data: plan.md front matter
 
