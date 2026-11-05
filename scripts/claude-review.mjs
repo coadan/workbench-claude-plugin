@@ -4,6 +4,7 @@
 // Usage (as a hooks.review command; Workbench sets the WORKBENCH_* environment and runs it in the worktree):
 //   node {plugin}/scripts/claude-review.mjs --prompt <file> [--model <id>] [--effort <level>]
 //        [--with acceptance,diff,changed,qa,receipt,plan] [--max-diff <chars>]
+//        [--add-dir <dir>[,<dir>…]] [--include <file>[,<file>…]]
 //
 //   --prompt   the reviewer's instructions: an absolute path, or one relative to the repository root
 //              (WORKBENCH_ROOT), for example a prompt kept in .workbench/ that is never committed
@@ -16,6 +17,10 @@
 //                receipt     the checks that ran and their results
 //              The author's review.md is never given, and the file tools stay inside the worktree.
 //   --max-diff a diff longer than this is cut, and the reviewer reads the files itself (default 300000)
+//   --add-dir  directories outside the worktree the reviewer may also read (a sibling repository's rules, say);
+//              name the directories it needs, never a parent of the task's evidence, or it is no longer blind
+//   --include  files whose content is added to the prompt, each as its own section (context a wrapper
+//              script computed, such as the state of the same task in sibling repositories)
 //
 // The session is restricted: Read, Grep and Glob only, confined to the worktree, no settings files, no MCP
 // servers, no session saved. Its structured output goes to WORKBENCH_REVIEW_OUT. WORKBENCH_CLAUDE overrides
@@ -119,17 +124,24 @@ function main() {
   if (!flags.prompt) die("--prompt <file> is required");
   const promptFile = path.isAbsolute(flags.prompt) ? flags.prompt : path.join(process.env.WORKBENCH_ROOT || process.cwd(), flags.prompt);
   if (!fs.existsSync(promptFile)) die(`no prompt at ${promptFile}`);
-  const want = (flags.with || "acceptance,diff").split(",").map((s) => s.trim()).filter(Boolean);
+  const list = (v) => (v || "").split(",").map((s) => s.trim()).filter(Boolean);
+  const want = list(flags.with || "acceptance,diff");
+  const dirs = list(flags["add-dir"]);
+  for (const d of dirs) if (!fs.existsSync(d) || !fs.statSync(d).isDirectory()) die(`--add-dir ${d} is not a directory`);
+  const includes = list(flags.include);
+  for (const f of includes) if (!fs.existsSync(f) || !fs.statSync(f).isFile()) die(`--include ${f} is not a file`);
   for (const w of want) if (!SECTIONS[w]) die(`--with ${w}: one of ${Object.keys(SECTIONS).join(", ")}`);
   const parts = [fs.readFileSync(promptFile, "utf8").trim(), `Task: ${env("WORKBENCH_TASK")}. You are reviewer ${env("WORKBENCH_REVIEWER")}, working in ${env("WORKBENCH_WORKTREE")}; the files there are the checked tree.`];
   for (const w of want) {
     const [title, body] = SECTIONS[w](flags);
     parts.push(`## ${title}\n\n<${w}>\n${body.trim()}\n</${w}>`);
   }
+  for (const f of includes) parts.push(`## Included: ${path.basename(f)}\n\n<include>\n${fs.readFileSync(f, "utf8").trim()}\n</include>`);
   parts.push(CONTRACT);
   const args = ["-p", "--output-format", "json", "--json-schema", JSON.stringify(SCHEMA), "--restricted", "--tools", "Read,Grep,Glob", "--strict-mcp-config", "--permission-mode", "dontAsk", "--no-session-persistence"];
   if (flags.model) args.push("--model", flags.model);
   if (flags.effort) args.push("--effort", flags.effort);
+  for (const d of dirs) args.push("--add-dir", d);
   const r = spawnSync(process.env.WORKBENCH_CLAUDE || "claude", args, { cwd: env("WORKBENCH_WORKTREE"), input: parts.join("\n\n"), encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
   if (r.error) die(`could not run claude: ${r.error.message}`);
   let res;

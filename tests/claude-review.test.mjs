@@ -111,3 +111,19 @@ test("a prompt path is read relative to WORKBENCH_ROOT, and claude's error fails
   assert.match(s.call().input, /MY-RULE/);
   assert.equal(fs.existsSync(s.env.WORKBENCH_REVIEW_OUT), false);
 });
+
+test("--add-dir lets the reviewer read named directories, and --include adds files to its prompt", () => {
+  const s = setup(ok);
+  const extra = fs.mkdtempSync(path.join(os.tmpdir(), "wb-cr-dir-"));
+  const ctxFile = path.join(extra, "branches.txt");
+  fs.writeFileSync(ctxFile, "sibling repo: branch feat/x has 3 changed files\n");
+  const run = (...args) => spawnSync("node", [runner, "--prompt", path.join(prompts, "task.md"), ...args], { cwd: s.wt, env: s.env, encoding: "utf8" });
+  const r = run("--add-dir", `${extra},${s.env.WORKBENCH_TASK_DIR}`, "--include", ctxFile);
+  assert.equal(r.status, 0, r.stderr);
+  const { args, input } = s.call();
+  const dirs = args.flatMap((a, i) => (a === "--add-dir" ? [args[i + 1]] : []));
+  assert.deepEqual(dirs, [extra, s.env.WORKBENCH_TASK_DIR]);
+  assert.match(input, /branches\.txt[\s\S]*feat\/x has 3 changed files/);
+  assert.match(run("--add-dir", path.join(extra, "nope")).stderr, /--add-dir .*nope.* is not a directory/);
+  assert.match(run("--include", path.join(extra, "nope.txt")).stderr, /--include .*nope\.txt.* is not a file/);
+});
