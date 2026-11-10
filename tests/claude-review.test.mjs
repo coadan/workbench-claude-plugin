@@ -1,72 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { fakeCodex, ok, passed, prompts, setup } from "./review-fixture.mjs";
 
+// claude-review.mjs: the Claude-first contract, with Codex only as an opt-in fallback.
 const runner = fileURLToPath(new URL("../scripts/claude-review.mjs", import.meta.url));
-const prompts = fileURLToPath(new URL("../reviewers/", import.meta.url));
-const git = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
-
-// A worktree with one change, a task directory with plan.md and qa.md, and a fake claude that records its
-// arguments and prompt and answers with `answer`.
-function setup(answer) {
-  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "wb-cr-")));
-  const wt = path.join(dir, "wt");
-  fs.mkdirSync(wt);
-  git(wt, "init", "-q", "-b", "main");
-  git(wt, "config", "user.email", "t@example.com");
-  git(wt, "config", "user.name", "t");
-  fs.writeFileSync(path.join(wt, "a.txt"), "a\n");
-  git(wt, "add", ".");
-  git(wt, "commit", "-qm", "init");
-  const base = git(wt, "rev-parse", "HEAD");
-  fs.writeFileSync(path.join(wt, "a.txt"), "a changed\n");
-  fs.writeFileSync(path.join(wt, "new.txt"), "brand new\n");
-  git(wt, "add", "-A");
-  const tree = git(wt, "write-tree");
-  git(wt, "reset", "-q");
-  const task = path.join(dir, "task");
-  fs.mkdirSync(task);
-  fs.writeFileSync(path.join(task, "plan.md"), "---\ntype: feat\nobjective: change a\nscope:\n  - .\n---\n# t\n\n## Steps\n\n- my private reasoning step\n\n## Acceptance\n\n- [ ] a.txt says changed\n");
-  fs.writeFileSync(path.join(task, "qa.md"), "Tried an empty a.txt: the check failed as it should.\n");
-  fs.writeFileSync(path.join(task, "review.md"), "# Review\n\nAuthor's own reasoning: SECRET-AUTHOR-NOTE\n");
-  fs.writeFileSync(path.join(task, "changed"), "a.txt\nnew.txt\n");
-  fs.writeFileSync(path.join(task, "receipt.json"), JSON.stringify({ passed: true, checks: [{ name: "test", ok: true }] }));
-  const fake = path.join(dir, "fake-claude.mjs");
-  fs.writeFileSync(fake, `#!/usr/bin/env node
-const fs = require("fs");
-const input = fs.readFileSync(0, "utf8");
-fs.writeFileSync(${JSON.stringify(path.join(dir, "call.json"))}, JSON.stringify({ args: process.argv.slice(2), input, cwd: process.cwd() }));
-process.stdout.write(${JSON.stringify(JSON.stringify(answer))});
-`);
-  fs.renameSync(fake, fake.replace(/\.mjs$/, ".cjs"));
-  const bin = path.join(dir, "claude");
-  fs.writeFileSync(bin, `#!/bin/sh\nexec node ${JSON.stringify(fake.replace(/\.mjs$/, ".cjs"))} "$@"\n`);
-  fs.chmodSync(bin, 0o755);
-  const env = {
-    ...process.env,
-    WORKBENCH_CLAUDE: bin,
-    WORKBENCH_TASK: "t",
-    WORKBENCH_TASK_DIR: task,
-    WORKBENCH_WORKTREE: wt,
-    WORKBENCH_BASE: base,
-    WORKBENCH_TREE: tree,
-    WORKBENCH_PLAN: path.join(task, "plan.md"),
-    WORKBENCH_QA: path.join(task, "qa.md"),
-    WORKBENCH_RECEIPT: path.join(task, "receipt.json"),
-    WORKBENCH_CHANGED: path.join(task, "changed"),
-    WORKBENCH_REVIEW_OUT: path.join(task, "out.json"),
-    WORKBENCH_REVIEWER: "task",
-  };
-  const call = () => JSON.parse(fs.readFileSync(path.join(dir, "call.json"), "utf8"));
-  const out = () => JSON.parse(fs.readFileSync(env.WORKBENCH_REVIEW_OUT, "utf8"));
-  return { dir, wt, env, call, out };
-}
-
-const ok = { type: "result", is_error: false, structured_output: { verdict: "fail", summary: "s", findings: [{ id: "F1", severity: "blocking", escalate: false, title: "t", detail: "d", evidence: "a.txt:1" }] } };
 
 test("the blind task reviewer sees the objective, acceptance and diff, never the steps, QA notes or review", () => {
   const s = setup(ok);
@@ -128,23 +70,12 @@ test("--add-dir lets the reviewer read named directories, and --include adds fil
   assert.match(run("--include", path.join(extra, "nope.txt")).stderr, /--include .*nope\.txt.* is not a file/);
 });
 
-const passed = { verdict: "pass", summary: "Checked.", findings: [] };
+// The legacy opt-in: a fallback model and effort in the environment.
 function fallback(s, answer = passed, status = 0) {
-  const binary = path.join(s.dir, "codex.cjs");
-  const record = path.join(s.dir, "codex-call.json");
-  fs.writeFileSync(binary, `#!/usr/bin/env node
-const fs = require("node:fs");
-const args = process.argv.slice(2);
-const input = fs.readFileSync(0, "utf8");
-fs.writeFileSync(${JSON.stringify(record)}, JSON.stringify({args, input, cwd: process.cwd(), schema: JSON.parse(fs.readFileSync(args[args.indexOf("--output-schema") + 1], "utf8"))}));
-fs.writeFileSync(args[args.indexOf("--output-last-message") + 1], ${JSON.stringify(JSON.stringify(answer))});
-process.exit(${status});
-`);
-  fs.chmodSync(binary, 0o755);
-  s.env.WORKBENCH_CODEX = binary;
+  const f = fakeCodex(s, { answer, status });
   s.env.WORKBENCH_FALLBACK_MODEL = "gpt-6.1-sol";
   s.env.WORKBENCH_FALLBACK_EFFORT = "xhigh";
-  return { called: () => fs.existsSync(record), call: () => JSON.parse(fs.readFileSync(record, "utf8")) };
+  return f;
 }
 const run = (s, ...args) => spawnSync("node", [runner, "--prompt", path.join(prompts, "task.md"), ...args], { cwd: s.wt, env: s.env, encoding: "utf8" });
 
