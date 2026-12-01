@@ -20,6 +20,7 @@ Run `inspect`. The configuration is `.workbench.json` at the repository root (sh
 - **`hooks.prepare`:** commands run in a new worktree.
 - **`hooks.check`:** commands that verify it.
 - **`hooks.review`:** reviewers `review` runs on the checked tree, each when a changed file matches its `when` globs (see "Reviewers").
+- **`follow`** (default `true`) and **`hooks.followed`:** in `direct` and `pr` mode, `sync`, `land --merged` and each session start fast-forward the primary checkout's base branch to the remote base, only by fast-forward; a result's `follow` says `moved`, `level` or `kept` with the reason. `hooks.followed` runs in the primary checkout after a move (`WORKBENCH_FOLLOWED_FROM`, `WORKBENCH_FOLLOWED_TO`), to rebuild what the move made stale. Keep the primary checkout on the base branch with no commits of its own, so it can follow.
 - **`hooks.merged`:** commands run in the primary checkout once the task's change is on the base branch (at `land --merged` in pr mode, at `land` in local and direct mode), with `WORKBENCH_TASK`, `WORKBENCH_TASK_DIR`, `WORKBENCH_BRANCH`, `WORKBENCH_BASE`, `WORKBENCH_MERGED` and `WORKBENCH_PR` set; output in `merged.log`. A repository uses them to act on a merge, such as moving its tracker's issues.
 - **`links`** (optional): git-ignored paths every new worktree gets as symlinks into the primary checkout (shared notes, caches). Ignore each with a pattern without a trailing slash (`notes`, not `notes/`); a link git does not ignore fails setup.
 
@@ -93,7 +94,7 @@ Worktree hooks (`WorktreeCreate`, `WorktreeRemove`) are not part of this flow. I
 
 ## Hooks
 
-At session start, resume and compaction, and at subagent start, the plugin prints a short context for configured repositories: the mode, the base and the active tasks. It prints nothing in other repositories.
+At session start, resume and compaction, and at subagent start, the plugin prints a short context for configured repositories: the mode, the base and the active tasks. At a session start (not a subagent's) it first fetches the base and lets the primary checkout follow it, and says when it moved or why it could not. It prints nothing in other repositories.
 
 ## Reviewer availability
 

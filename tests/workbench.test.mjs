@@ -1110,3 +1110,127 @@ test("check hashes a file rewritten with the same size and mtime as the index re
   assert.equal(c.receipt.tree, want);
   assert.equal(c.receipt.passed, true);
 });
+
+// ---------------------------------------------------------------- following the base
+
+// A commit pushed to the remote base from elsewhere, as a merged PR would put it there.
+function pushToBase(remote, file = "far.txt") {
+  const other = forge(remote);
+  fs.writeFileSync(path.join(other, file), `${file}\n`);
+  git(other, "add", ".");
+  git(other, "commit", "-qm", `add ${file}`);
+  git(other, "push", "-q", "origin", "main");
+  return git(other, "rev-parse", "HEAD");
+}
+const setConfig = (dir, edit) => {
+  const f = path.join(dir, ".git", "workbench.json");
+  const cfg = JSON.parse(fs.readFileSync(f, "utf8"));
+  edit(cfg);
+  fs.writeFileSync(f, JSON.stringify(cfg));
+};
+
+test("sync fast-forwards the primary checkout's base branch to the remote base", () => {
+  const { dir, remote } = prRepo();
+  const before = git(dir, "rev-parse", "HEAD");
+  const sha = pushToBase(remote);
+  const s = run(["sync"], dir);
+  assert.deepEqual(s.follow, { follow: "moved", from: before, to: sha, commits: 1 });
+  assert.equal(s.primaryHead, sha);
+  assert.equal(s.behind, 0);
+  assert.equal(fs.readFileSync(path.join(dir, "far.txt"), "utf8"), "far.txt\n");
+  assert.equal(run(["sync"], dir).follow.follow, "level");
+});
+
+test("the base is followed only by fast-forward: own commits, another branch or an overwritten edit keep it", () => {
+  const own = prRepo();
+  fs.writeFileSync(path.join(own.dir, "mine.txt"), "mine\n");
+  git(own.dir, "add", ".");
+  git(own.dir, "commit", "-qm", "mine");
+  const mine = git(own.dir, "rev-parse", "HEAD");
+  pushToBase(own.remote);
+  const a = run(["sync"], own.dir).follow;
+  assert.equal(a.follow, "kept");
+  assert.match(a.reason, /main has 1 commit\(s\) that origin\/main lacks/);
+  assert.equal(git(own.dir, "rev-parse", "HEAD"), mine, "no merge, rebase or reset");
+
+  const other = prRepo();
+  git(other.dir, "switch", "-q", "-c", "side");
+  pushToBase(other.remote);
+  const b = run(["sync"], other.dir).follow;
+  assert.equal(b.follow, "kept");
+  assert.match(b.reason, /on side, not main/);
+
+  const dirty = prRepo();
+  pushToBase(dirty.remote, "far.txt");
+  fs.writeFileSync(path.join(dirty.dir, "far.txt"), "an untracked file the move would overwrite\n");
+  const c = run(["sync"], dirty.dir).follow;
+  assert.equal(c.follow, "kept");
+  assert.match(c.reason, /fast-forward failed/);
+  assert.equal(fs.readFileSync(path.join(dirty.dir, "far.txt"), "utf8"), "an untracked file the move would overwrite\n");
+
+  const edited = prRepo();
+  fs.writeFileSync(path.join(edited.dir, "a.txt"), "edited here\n");
+  const sha = pushToBase(edited.remote);
+  const d = run(["sync"], edited.dir).follow;
+  assert.equal(d.follow, "moved", "an edit the move does not touch stays and the branch moves");
+  assert.equal(git(edited.dir, "rev-parse", "HEAD"), sha);
+  assert.equal(fs.readFileSync(path.join(edited.dir, "a.txt"), "utf8"), "edited here\n");
+});
+
+test("follow: false and local mode leave the primary checkout alone", () => {
+  const { dir, remote } = prRepo();
+  setConfig(dir, (c) => (c.follow = false));
+  const before = git(dir, "rev-parse", "HEAD");
+  pushToBase(remote);
+  const s = run(["sync"], dir);
+  assert.equal(s.follow, undefined);
+  assert.equal(git(dir, "rev-parse", "HEAD"), before);
+  assert.equal(run(["sync"], repo({ mode: "local", hooks: { check: [checkOk] } })).follow, undefined);
+});
+
+test("hooks.followed runs in the primary checkout after a move, and only then", () => {
+  const { dir, remote } = prRepo();
+  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "wb-follow-")), "runs.jsonl");
+  const keys = ["WORKBENCH_BASE", "WORKBENCH_FOLLOWED_FROM", "WORKBENCH_FOLLOWED_TO"];
+  const src = `const fs=require("fs");fs.appendFileSync(${JSON.stringify(out)},JSON.stringify({cwd:process.cwd(),...Object.fromEntries(${JSON.stringify(keys)}.map(x=>[x,process.env[x]]))})+"\\n")`;
+  setConfig(dir, (c) => (c.hooks.followed = [{ name: "record", command: ["node", "-e", src] }]));
+  run(["sync"], dir);
+  assert.equal(hookRuns(out).length, 0, "level: no hook");
+  const before = git(dir, "rev-parse", "HEAD");
+  const sha = pushToBase(remote);
+  const s = run(["sync"], dir);
+  assert.deepEqual(s.follow.followed.map((r) => [r.name, r.ok]), [["record", true]]);
+  assert.deepEqual(hookRuns(out), [{ cwd: fs.realpathSync(dir), WORKBENCH_BASE: "main", WORKBENCH_FOLLOWED_FROM: before, WORKBENCH_FOLLOWED_TO: sha }]);
+  assert.match(fs.readFileSync(path.join(dir, ".workbench", "followed.log"), "utf8"), /===== record \(exit 0\) =====/);
+});
+
+test("a session start follows the base and says so; a subagent start does not", () => {
+  const { dir, remote } = prRepo();
+  const sha = pushToBase(remote);
+  const sub = JSON.parse(run(["context", "--hook", "SubagentStart"], dir));
+  assert.doesNotMatch(sub.hookSpecificOutput.additionalContext, /followed/);
+  assert.notEqual(git(dir, "rev-parse", "HEAD"), sha);
+  const text = run(["context"], dir);
+  assert.match(text, /The primary checkout's main followed origin\/main: 1 commit\(s\)/);
+  assert.equal(git(dir, "rev-parse", "HEAD"), sha);
+  git(dir, "switch", "-q", "-c", "side");
+  assert.match(run(["context"], dir), /did not follow origin\/main: the primary checkout is on side, not main/);
+});
+
+test("land --merged brings the primary checkout to the merge before hooks.merged runs there", () => {
+  const { dir, remote } = prRepo();
+  const out = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "wb-hook-")), "head.txt");
+  setConfig(dir, (c) => (c.hooks.merged = [{ name: "head", command: ["sh", "-c", `git rev-parse HEAD > ${JSON.stringify(out)}`] }]));
+  const s = begin(dir, "f1", "y.txt");
+  fs.writeFileSync(path.join(s.task.path, "y.txt"), "y\n");
+  run(["check", "f1"], dir);
+  passReview(dir, "f1");
+  writePr(dir, "f1");
+  run(["land", "f1", "--message", "docs: y"], dir);
+  const sha = squashAndDelete(remote, "docs/f1");
+  const done = run(["land", "f1", "--merged", sha], dir);
+  assert.equal(done.follow.follow, "moved");
+  assert.equal(git(dir, "rev-parse", "HEAD"), sha);
+  assert.equal(fs.readFileSync(out, "utf8").trim(), sha);
+  assert.equal(fs.readFileSync(path.join(dir, "y.txt"), "utf8"), "y\n");
+});

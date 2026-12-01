@@ -6,7 +6,7 @@
 //
 // Usage: node workbench.mjs <command> [args]   (--repo <path> repeats a command in a sibling repo)
 //   inspect                         show the resolved configuration
-//   sync                            fetch the base (non-local modes) and report drift;
+//   sync                            fetch the base (non-local modes), follow it and report drift;
 //                                   in a task with an open PR, sync a changed pr.md to it
 //   status                          list tasks and their state
 //   start <name> [--base <ref>]   a new worktree and task <name>; its data goes in plan.md's front matter
@@ -25,11 +25,18 @@
 //   land [name] --merged <sha>      after a PR merged: confirm, clean up and run hooks.merged; on a landed
 //                                   task, run hooks.merged again (after one failed)
 //   abandon <name>                  remove a task's clean worktree, keep its evidence
-//   context [--hook <event>]        short context for hooks (silent when unconfigured); --hook prints it
+//   context [--hook <event>]        short context for hooks (silent when unconfigured); at a session start it
+//                                   fetches and follows the base first; --hook prints it
 //                                   as the event's hookSpecificOutput.additionalContext JSON
 //
 // Configuration: .workbench.json at the repository root (shared), or
 // .git/workbench.json (this clone only; never committed). The repository file wins.
+//
+// Following the base (pr and direct mode): when the primary checkout has the base branch checked out, sync,
+// land --merged and the SessionStart context fast-forward it to the fetched remote base, so whatever reads the
+// primary checkout sees what the base holds. Fast-forward only: a checkout with its own commits, on another
+// branch, or with a local edit the move would overwrite stays as it is, and the answer says why. "follow": false
+// turns it off; hooks.followed runs after each move.
 
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import crypto from "node:crypto";
@@ -114,6 +121,8 @@ function loadConfig(root) {
         prepare: raw.hooks?.prepare || [],
         check: raw.hooks?.check || [],
         merged: raw.hooks?.merged || [], // run once the task's change is on the base branch
+        follow: raw.follow !== false, // fast-forward the primary checkout's base branch to the remote base
+        followed: raw.hooks?.followed || [], // run in the primary checkout after it followed the base
         review: reviewersOf(file, raw.hooks?.review || []),
         links: linksOf(file, raw.links),
       };
@@ -279,6 +288,39 @@ function fetchBase(ctx) {
   if (!r.ok) fail(`fetch ${ctx.cfg.remote} ${ctx.cfg.branch} failed: ${r.err}`);
 }
 
+// Bring the primary checkout's base branch up to the fetched remote base, by fast-forward only (pr and direct mode).
+// Answers null when following is off, else { follow: moved | level | kept, from, to, reason? , followed? }.
+function followBase(ctx) {
+  if (ctx.cfg.mode === "local" || !ctx.cfg.follow) return null;
+  const ref = baseRef(ctx);
+  const to = tryGit(ctx.root, "rev-parse", "--verify", "--quiet", `${ref}^{commit}`).out;
+  const branch = tryGit(ctx.root, "branch", "--show-current").out;
+  const from = tryGit(ctx.root, "rev-parse", "HEAD").out;
+  const kept = (reason) => ({ follow: "kept", from, to, reason });
+  if (!to) return kept(`${ref} is not fetched`);
+  if (branch !== ctx.cfg.branch) return kept(`the primary checkout is on ${branch || "a detached HEAD"}, not ${ctx.cfg.branch}`);
+  if (from === to) return { follow: "level", from, to };
+  if (!tryGit(ctx.root, "merge-base", "--is-ancestor", from, to).ok) {
+    const own = tryGit(ctx.root, "rev-list", "--count", `${ref}..HEAD`).out;
+    return kept(`${ctx.cfg.branch} has ${own} commit(s) that ${ref} lacks; move them to a branch to let it follow`);
+  }
+  const r = tryGit(ctx.root, "merge", "--ff-only", "--quiet", ref);
+  if (!r.ok) return kept(`the fast-forward failed: ${r.err.split("\n").find((l) => l.trim()) || "no reason given"}`);
+  const out = { follow: "moved", from, to, commits: Number(tryGit(ctx.root, "rev-list", "--count", `${from}..${to}`).out || 0) };
+  if (!ctx.cfg.followed.length) return out;
+  const env = { WORKBENCH_BASE: ctx.cfg.branch, WORKBENCH_FOLLOWED_FROM: from, WORKBENCH_FOLLOWED_TO: to };
+  fs.mkdirSync(ctx.home, { recursive: true });
+  const log = path.join(ctx.home, "followed.log");
+  const results = runHooks(ctx.cfg.followed, ctx.root, log, env);
+  return { ...out, followed: results, ...(!results.every((x) => x.ok) && { followedNote: `a followed hook failed (see ${log})` }) };
+}
+
+// The context hook's fetch: bounded, never prompting, failures ignored (the follow then reports what it has).
+function fetchBaseQuietly(ctx) {
+  if (ctx.cfg.mode === "local") return;
+  spawnSync("git", ["fetch", "--quiet", ctx.cfg.remote, ctx.cfg.branch], { cwd: ctx.root, timeout: 8000, env: { ...process.env, GIT_TERMINAL_PROMPT: "0" } });
+}
+
 function runHooks(hooks, cwd, logFile, env) {
   const results = [];
   for (const h of hooks) {
@@ -433,12 +475,13 @@ function cmdInspect(cwd) {
 function cmdSync(ctx, task) {
   const applied = task ? withLock(ctx, () => applyPlan(ctx, task)) : undefined;
   fetchBase(ctx);
+  const follow = followBase(ctx);
   const ref = baseRef(ctx);
   const head = git(ctx.root, "rev-parse", "HEAD");
   const base = git(ctx.root, "rev-parse", ref);
   const counts = tryGit(ctx.root, "rev-list", "--left-right", "--count", `HEAD...${ref}`).out.split(/\s+/);
   const recent = git(ctx.root, "log", "--oneline", "-8", ref);
-  const out = { base: ref, baseSha: base, primaryHead: head, ahead: Number(counts[0] || 0), behind: Number(counts[1] || 0), recent, ...(task && { task: task.name, branch: task.branch, note: applied }) };
+  const out = { base: ref, baseSha: base, primaryHead: head, ahead: Number(counts[0] || 0), behind: Number(counts[1] || 0), ...(follow && { follow }), recent, ...(task && { task: task.name, branch: task.branch, note: applied }) };
   if (!task || ctx.cfg.mode !== "pr" || !fs.existsSync(path.join(taskDir(ctx, task.name), "pr.md"))) return out;
   const open = openPrFor(task);
   if (!open) return { ...out, pr: null, note: [applied, "no open PR for this task; land opens it"].filter(Boolean).join("; ") };
@@ -1027,7 +1070,8 @@ function deliver(ctx, task, flags, { head, prMd }) {
     const r = tryGit(task.path, "push", ctx.cfg.remote, `${head}:refs/heads/${ctx.cfg.branch}`);
     if (!r.ok) fail(`push failed: ${r.err}`);
     fetchBase(ctx);
-    return finish(ctx, task, head);
+    const follow = followBase(ctx);
+    return { ...finish(ctx, task, head), ...(follow && { follow }) };
   }
   const r = tryGit(task.path, "push", "-u", ...leaseOf(ctx, task), ctx.cfg.remote, task.branch);
   if (!r.ok) fail(`push of ${task.branch} failed: ${r.err}`);
@@ -1159,7 +1203,9 @@ function closeAfterMerge(ctx, task, sha) {
     const v = forge(ctx.root, "pr", "view", task.branch, "--json", "url");
     if (v.ok) task.pr = JSON.parse(v.out).url;
   }
-  return finish(ctx, task, sha);
+  // The primary checkout follows the merge before hooks.merged runs there.
+  const follow = followBase(ctx);
+  return { ...finish(ctx, task, sha), ...(follow && { follow }) };
 }
 
 // The patch-id of the diff from a to b, whitespace kept; empty for an empty diff.
@@ -1225,15 +1271,25 @@ function cmdAbandon(ctx, task) {
   });
 }
 
-function cmdContext(cwd) {
+function cmdContext(cwd, { follow = false } = {}) {
   const root = primaryRoot(cwd);
   if (!root) return "";
   const cfg = loadConfig(root);
   if (!cfg) return "";
   const ctx = ctxAt(root, cfg);
   const ref = baseRef(ctx);
+  // A session start brings the primary checkout up to the base; a subagent's start leaves it to the session's.
+  let followed = null;
+  if (follow && cfg.mode !== "local" && cfg.follow) {
+    try {
+      fetchBaseQuietly(ctx);
+      followed = followBase(ctx);
+    } catch {}
+  }
   const base = tryGit(root, "rev-parse", "--short", ref).out || "?";
   const lines = [`Workbench (${cfg.mode} mode, base ${ref} @ ${base}). Start scoped work with the workbench skill; never edit the primary checkout for a task.`];
+  if (followed?.follow === "moved") lines.push(`The primary checkout's ${cfg.branch} followed ${ref}: ${followed.commits} commit(s), now @ ${followed.to.slice(0, 8)}${followed.followedNote ? ` (${followed.followedNote})` : ""}.`);
+  if (followed?.follow === "kept") lines.push(`The primary checkout's ${cfg.branch} did not follow ${ref}: ${followed.reason}.`);
   let tasks = [];
   try {
     tasks = cmdStatus(ctx).filter((t) => !CLOSED.includes(t.state));
@@ -1383,7 +1439,7 @@ export function run(argv, cwd = process.cwd(), io = {}) {
       return cmdInspect(cwd);
     case "context": {
       // Plain stdout is context for SessionStart; other events, such as SubagentStart, take it as additionalContext.
-      const text = cmdContext(cwd);
+      const text = cmdContext(cwd, { follow: !flags.hook || flags.hook === "SessionStart" });
       if (!flags.hook || !text) return text;
       return JSON.stringify({ hookSpecificOutput: { hookEventName: flags.hook, additionalContext: text } });
     }
