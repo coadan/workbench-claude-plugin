@@ -13,7 +13,9 @@ they tried and what they saw. Enough QA:
 - names the evidence (a command and its output, a test name, a screenshot path, a log line), never only "works";
 - states what was not tried, and why.
 
-For each gap, write a blocking finding addressed to the implementer: what to try, on which file or behaviour,
-and what evidence to record in qa.md. When there is no qa.md, fail with one blocking finding that lists the QA
-the change needs. When the QA is enough, pass with no findings. Recommend, never decide: an optional extra
-check is a recommendation, and a question only the user can settle is escalated.
+Write each gap as a finding addressed to the implementer: what to try, on which file or behaviour, and what
+evidence to record in qa.md. A gap is blocking when an acceptance item has no evidence at all, when the
+recorded evidence contradicts the claim it supports, or when an untried edge could lose, corrupt or misstate
+data. Any other untried edge is a recommendation. When there is no qa.md, fail with one blocking finding that
+lists the QA the change needs. When the QA is enough, pass with no findings. Recommend, never decide: an
+optional extra check is a recommendation, and a question only the user can settle is escalated.

@@ -1055,6 +1055,29 @@ test("a reviewer that fails or writes no valid result fails review, and land ref
   assert.throws(() => run(["land", "rv5", "--message", "feat: b"], dir), /reviewer broken did not complete/);
 });
 
+test("a rerun gets the reviewer's last round and the answers to it; a first round gets none", async () => {
+  // Records what WORKBENCH_PREVIOUS held on each run, and fails with one blocking finding.
+  const code = `const fs=require("fs");const e=process.env;fs.appendFileSync(e.WORKBENCH_COUNT+"/seen.jsonl",JSON.stringify(e.WORKBENCH_PREVIOUS?JSON.parse(fs.readFileSync(e.WORKBENCH_PREVIOUS,"utf8")):null)+"\\n");fs.writeFileSync(e.WORKBENCH_REVIEW_OUT, process.argv[1]);`;
+  const failing = { verdict: "fail", summary: "one gap", findings: [{ id: "F1", severity: "blocking", escalate: false, title: "Refuse an empty file", detail: "d", evidence: "b.txt:1" }] };
+  const dir = reviewRepo([{ name: "tech", command: ["node", "-e", code, JSON.stringify(failing)] }]);
+  const s = begin(dir, "rv7");
+  fs.writeFileSync(path.join(s.task.path, "b.txt"), "b\n");
+  const first = run(["check", "rv7"], dir).receipt.tree;
+  await run(["review", "rv7"], dir);
+  run(["answer", "rv7", "--id", "tech/F1", "--kind", "done", "--text", "refused now"], dir);
+  fs.writeFileSync(path.join(s.task.path, "b.txt"), "b2\n");
+  run(["check", "rv7"], dir);
+  await run(["review", "rv7"], dir);
+  const seen = fs.readFileSync(path.join(dir, "seen.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(seen[0], null);
+  assert.equal(seen[1].tree, first);
+  assert.equal(seen[1].verdict, "fail");
+  assert.deepEqual(seen[1].findings.map((f) => f.title), ["Refuse an empty file"]);
+  assert.deepEqual(seen[1].answers, { "tech/F1": { kind: "done", text: "refused now" } });
+  // The answer to the last run still goes from review.md once the reviewer ran again.
+  assert.doesNotMatch(reviewMd(dir, "rv7").split(/^## Answers\s*$/m).pop(), /tech\/F1/);
+});
+
 test("a reviewer gets the task's paths in its environment, {plugin} in its command, and runs in the worktree", async () => {
   const code = `const fs=require("fs");const e=process.env;fs.writeFileSync(e.WORKBENCH_REVIEW_OUT, JSON.stringify({verdict:"pass",summary:JSON.stringify({cwd:process.cwd(),plugin:process.argv[1],tree:e.WORKBENCH_TREE,base:e.WORKBENCH_BASE,plan:fs.existsSync(e.WORKBENCH_PLAN),changed:fs.readFileSync(e.WORKBENCH_CHANGED,"utf8"),name:e.WORKBENCH_REVIEWER}),findings:[]}))`;
   const dir = reviewRepo([{ name: "env", command: ["node", "-e", code, "{plugin}/scripts"] }]);

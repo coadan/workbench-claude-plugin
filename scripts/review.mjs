@@ -24,6 +24,9 @@
 //                qa          qa.md, the author's record of what they tried to break
 //                receipt     the checks that ran and their results
 //                pr          pr.md, the pull request's title and description
+//                previous    this reviewer's last completed round on the task (its findings and the author's
+//                            answers) and the diff from that round's tree to this one, with the rules for a
+//                            follow-up round; nothing when this is the reviewer's first round
 //              The author's review.md is never given, and the file tools stay inside the worktree.
 //   --max-diff a diff longer than this is cut, and the reviewer reads the files itself (default 300000)
 //   --add-dir  directories outside the worktree the reviewer may also read (a sibling repository's rules, say);
@@ -128,10 +131,42 @@ function acceptanceOf(plan) {
   return `Objective: ${objective.trim() || "(none stated)"}\n\nAcceptance:\n${section || "(none stated)"}`;
 }
 
-function diffOf(max) {
-  const out = execFileSync("git", ["diff", "--no-color", env("WORKBENCH_BASE"), env("WORKBENCH_TREE")], { cwd: env("WORKBENCH_WORKTREE"), encoding: "utf8", maxBuffer: 512 * 1024 * 1024 });
+function diffOf(max, from = env("WORKBENCH_BASE")) {
+  const out = execFileSync("git", ["diff", "--no-color", from, env("WORKBENCH_TREE")], { cwd: env("WORKBENCH_WORKTREE"), encoding: "utf8", maxBuffer: 512 * 1024 * 1024 });
   if (out.length <= max) return out;
   return `${out.slice(0, max)}\n\n[diff cut at ${max} of ${out.length} characters: read the remaining changed files yourself]`;
+}
+
+const FOLLOW_UP = `This is a follow-up round. Work in this order:
+
+1. For each earlier finding, decide whether the current tree resolves it. Repeat one that is not resolved, as a
+   new finding, and say what is still missing. A finding answered not-needed stands as answered unless you can
+   show the reason is wrong; then repeat it and say why. Never repeat a resolved finding.
+2. Review the changes since that round in full, at the usual bar.
+3. For the rest of the change, which the earlier round already reviewed, raise a blocking finding only for an
+   acceptance item the change does not meet, or for a defect that loses, corrupts or misstates data or breaks a
+   caller. Anything else you notice there for the first time is a recommendation.`;
+
+// This reviewer's last completed round (WORKBENCH_PREVIOUS, written by the engine) and what changed since.
+function previousOf(flags) {
+  const file = process.env.WORKBENCH_PREVIOUS;
+  if (!file || !fs.existsSync(file)) return "(none: this is the reviewer's first round on this task)";
+  const prev = JSON.parse(fs.readFileSync(file, "utf8"));
+  const lines = [FOLLOW_UP, "", `Earlier round on tree ${prev.tree}: ${prev.verdict}. ${prev.summary || ""}`.trim()];
+  for (const f of prev.findings || []) {
+    lines.push("", `- ${f.id} (${f.severity}${f.escalate ? ", escalate" : ""}): ${f.title}`, `  ${f.detail || ""}`.trimEnd());
+    const a = Object.entries(prev.answers || {}).find(([id]) => id.endsWith(`/${f.id}`));
+    lines.push(a ? `  Answer: ${a[1].kind}: ${a[1].text}` : "  Answer: (none)");
+  }
+  if (!(prev.findings || []).length) lines.push("", "(the earlier round had no findings)");
+  let since;
+  try {
+    since = prev.tree === env("WORKBENCH_TREE") ? "(no change to the tree; only the task's notes changed)" : diffOf(Number(flags["max-diff"] || 300000), prev.tree) || "(no change)";
+  } catch {
+    since = "(that round's tree is no longer in the repository: review the whole change at the usual bar)";
+  }
+  lines.push("", `Changes since that round (git diff ${String(prev.tree).slice(0, 12)} to the checked tree):`, "", since);
+  return lines.join("\n");
 }
 
 const SECTIONS = {
@@ -142,6 +177,7 @@ const SECTIONS = {
   qa: () => ["The author's QA notes (qa.md)", readIf(process.env.WORKBENCH_QA) || "(no qa.md: the author recorded no QA)"],
   receipt: () => ["The checks that ran (receipt.json)", readIf(process.env.WORKBENCH_RECEIPT) || "(no receipt)"],
   pr: () => ["The pull request's title and description (pr.md)", readIf(process.env.WORKBENCH_PR_FILE) || "(no pr.md yet)"],
+  previous: (flags) => ["Your previous round on this task", previousOf(flags)],
 };
 
 function validateVerdict(result) {

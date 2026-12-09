@@ -854,6 +854,14 @@ async function cmdReview(ctx, task, flags) {
       if (prior?.key === key && prior.ok && flags.fresh !== "true") return [r.name, prior, true];
       const outFile = path.join(rdir, `${r.name}.out.json`);
       fs.rmSync(outFile, { force: true });
+      // The reviewer's last completed round and the answers to it, so a rerun checks those findings and the change
+      // since then instead of starting a fresh search. check resets review.md on a new tree, so the answers come from
+      // the result file, where answer also records them.
+      const previousFile = path.join(rdir, `${r.name}.previous.json`);
+      fs.rmSync(previousFile, { force: true });
+      if (prior?.ok) {
+        fs.writeFileSync(previousFile, JSON.stringify({ tree: prior.tree, at: prior.at, verdict: prior.verdict, summary: prior.summary, findings: prior.findings, answers: prior.answers || {} }, null, 2) + "\n");
+      }
       const env = {
         WORKBENCH_REVIEWER: r.name,
         WORKBENCH_TASK: task.name,
@@ -868,6 +876,7 @@ async function cmdReview(ctx, task, flags) {
         WORKBENCH_RECEIPT: path.join(dir, "receipt.json"),
         WORKBENCH_CHANGED: changedFile,
         WORKBENCH_REVIEW_OUT: outFile,
+        ...(prior?.ok && { WORKBENCH_PREVIOUS: previousFile }),
       };
       const cmd = r.command.map((a) => a.replaceAll("{plugin}", PLUGIN_ROOT));
       const ran = await runReviewer(cmd, task.path, env, path.join(rdir, `${r.name}.log`));
@@ -962,6 +971,13 @@ function cmdAnswer(ctx, task, flags) {
       lines.splice(at, 0, ...(at === start + 1 ? ["", line] : [line]));
     }
     fs.writeFileSync(file, lines.join("\n").replace(/\n*$/, "\n"));
+    // Kept with the reviewer's result too, so its next round sees the answer after check has reset review.md.
+    const [reviewer, id] = flags.id.split("/");
+    const res = readResult(ctx, task, reviewer);
+    if (res?.ok && findingsOf(reviewer, res).some((f) => f.id === flags.id)) {
+      res.answers = { ...(res.answers || {}), [flags.id]: { kind: flags.kind, text } };
+      fs.writeFileSync(resultFile(ctx, task, reviewer), JSON.stringify(res, null, 2) + "\n");
+    }
     return { review: file, answered: flags.id, kind: flags.kind };
   });
 }

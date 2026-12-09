@@ -143,3 +143,25 @@ test("claude-review.mjs keeps Claude first and asks Codex only when a fallback m
   assert.notEqual(spawnSync("node", [legacy, "--prompt", path.join(prompts, "task.md")], { cwd: limited.wt, env: limited.env, encoding: "utf8" }).status, 0);
   assert.equal(unused.called(), false);
 });
+
+test("--with previous gives a rerun its last round, the answers and the diff since; a first round is told it is one", () => {
+  const s = setup(ok);
+  const codex = fakeCodex(s);
+  assert.equal(run(s, "--with", "acceptance,previous").status, 0);
+  assert.match(codex.call().input, /<previous>\n\(none: this is the reviewer's first round on this task\)/);
+
+  const prev = path.join(s.dir, "task", "previous.json");
+  const finding = (id, title) => ({ id, severity: "blocking", escalate: false, title, detail: `${title} detail`, evidence: "a.txt:1" });
+  fs.writeFileSync(prev, JSON.stringify({ tree: s.env.WORKBENCH_BASE, verdict: "fail", summary: "two gaps", findings: [finding("F1", "Refuse an empty a.txt"), finding("F2", "Name the field")], answers: { "task/F2": { kind: "not-needed", text: "no field exists" } } }));
+  s.env.WORKBENCH_PREVIOUS = prev;
+  assert.equal(run(s, "--with", "acceptance,previous").status, 0);
+  const input = codex.call().input;
+  assert.match(input, /This is a follow-up round/);
+  assert.match(input, /- F1 \(blocking\): Refuse an empty a\.txt\n  Refuse an empty a\.txt detail\n  Answer: \(none\)/);
+  assert.match(input, /- F2 \(blocking\): Name the field\n  Name the field detail\n  Answer: not-needed: no field exists/);
+  assert.match(input, /Changes since that round[\s\S]*\+a changed[\s\S]*\+brand new/);
+
+  fs.writeFileSync(prev, JSON.stringify({ tree: "0123456789abcdef0123456789abcdef01234567", verdict: "pass", summary: "", findings: [] }));
+  assert.equal(run(s, "--with", "previous").status, 0);
+  assert.match(codex.call().input, /\(the earlier round had no findings\)[\s\S]*no longer in the repository: review the whole change at the usual bar/);
+});
