@@ -135,16 +135,35 @@ function loadConfig(root) {
 const REVIEW_INPUTS = { plan: "plan.md", qa: "qa.md", pr: "pr.md" };
 const DEFAULT_INPUTS = ["plan", "qa"];
 
-// hooks.review: { name, when?: [globs], inputs?: [plan, qa, pr], command: [args] }; a reviewer runs when a changed file
-// matches a glob.
+// hooks.review: { name, when?: [globs], inputs?: [plan, qa, pr], after?: [names], command: [args] }; a reviewer runs
+// when a changed file matches a glob, and, with after, only once each named reviewer that also matches has settled.
 function reviewersOf(file, list) {
   for (const r of list) {
     if (!NAME.test(r.name || "")) fail(`${file}: hooks.review name ${JSON.stringify(r.name)}: lowercase letters, digits and dashes`);
     if (!Array.isArray(r.command) || r.command.length === 0) fail(`${file}: hooks.review ${r.name}: command must be a non-empty array`);
     if (r.when !== undefined && (!Array.isArray(r.when) || r.when.length === 0)) fail(`${file}: hooks.review ${r.name}: when must be a non-empty array of globs`);
     if (r.inputs !== undefined && (!Array.isArray(r.inputs) || r.inputs.some((i) => !REVIEW_INPUTS[i]))) fail(`${file}: hooks.review ${r.name}: inputs is a list of ${Object.keys(REVIEW_INPUTS).join(", ")}`);
+    if (r.after !== undefined && (!Array.isArray(r.after) || r.after.length === 0 || r.after.some((n) => typeof n !== "string"))) fail(`${file}: hooks.review ${r.name}: after must be a non-empty array of reviewer names`);
   }
   if (new Set(list.map((r) => r.name)).size !== list.length) fail(`${file}: hooks.review names must be unique`);
+  const names = new Set(list.map((r) => r.name));
+  for (const r of list) {
+    for (const n of r.after || []) {
+      if (n === r.name) fail(`${file}: hooks.review ${r.name}: after names the reviewer itself`);
+      if (!names.has(n)) fail(`${file}: hooks.review ${r.name}: after names ${JSON.stringify(n)}, which is not a registered reviewer`);
+    }
+  }
+  // after must not loop back: a reviewer that waits, through any chain, on itself would never run.
+  const byName = new Map(list.map((r) => [r.name, r]));
+  const state = new Map();
+  const visit = (name, trail) => {
+    if (state.get(name) === "done") return;
+    if (state.get(name) === "open") fail(`${file}: hooks.review after forms a cycle: ${[...trail, name].join(" -> ")}`);
+    state.set(name, "open");
+    for (const n of byName.get(name).after || []) visit(n, [...trail, name]);
+    state.set(name, "done");
+  };
+  for (const r of list) visit(r.name, []);
   return list;
 }
 
@@ -781,7 +800,7 @@ const MARK = ["<!-- workbench:reviewers -->", "<!-- /workbench:reviewers -->"];
 // A reviewer's text as it goes into review.md: one line, and never read as a heading, a list item or a marker.
 const oneLine = (s) => String(s ?? "").replace(/\s+/g, " ").replaceAll("<!--", "< !--").trim();
 
-function reviewerBlock(tree, results) {
+function reviewerBlock(tree, results, deferred = []) {
   const lines = [MARK[0], "## Reviewers", "", `Bound to tree ${tree}. Answer every finding under ## Answers as \`- <reviewer>/<id>: done|not-needed|human: <text>\` (the answer command writes it). A blocking or escalated finding needs \`human:\` with the user's own words, or a fix that clears it on the next review.`];
   for (const [name, res] of results) {
     lines.push("", `### ${name}: ${res.ok ? res.verdict : "did not complete"}`);
@@ -799,6 +818,7 @@ function reviewerBlock(tree, results) {
       if (f.evidence) lines.push(`  Evidence: ${oneLine(f.evidence)}`);
     }
   }
+  for (const d of deferred) lines.push("", `### ${d.name}: deferred`, "", `> Runs once ${d.waitsOn.join(", ")} settle${d.waitsOn.length === 1 ? "s" : ""}.`);
   lines.push(MARK[1]);
   return lines.join("\n");
 }
@@ -847,54 +867,80 @@ async function cmdReview(ctx, task, flags) {
   fs.mkdirSync(rdir, { recursive: true });
   const changedFile = path.join(rdir, "changed.txt");
   fs.writeFileSync(changedFile, changed.map((f) => `${f}\n`).join(""));
-  const done = await Promise.all(
-    list.map(async (r) => {
-      const key = reviewKey(ctx, task, r, tree);
-      const prior = readResult(ctx, task, r.name);
-      if (prior?.key === key && prior.ok && flags.fresh !== "true") return [r.name, prior, true];
-      const outFile = path.join(rdir, `${r.name}.out.json`);
-      fs.rmSync(outFile, { force: true });
-      // The reviewer's last completed round and the answers to it, so a rerun checks those findings and the change
-      // since then instead of starting a fresh search. check resets review.md on a new tree, so the answers come from
-      // the result file, where answer also records them.
-      const previousFile = path.join(rdir, `${r.name}.previous.json`);
-      fs.rmSync(previousFile, { force: true });
-      if (prior?.ok) {
-        fs.writeFileSync(previousFile, JSON.stringify({ tree: prior.tree, at: prior.at, verdict: prior.verdict, summary: prior.summary, findings: prior.findings, answers: prior.answers || {} }, null, 2) + "\n");
-      }
-      const env = {
-        WORKBENCH_REVIEWER: r.name,
-        WORKBENCH_TASK: task.name,
-        WORKBENCH_TASK_DIR: dir,
-        WORKBENCH_ROOT: ctx.root,
-        WORKBENCH_WORKTREE: task.path,
-        WORKBENCH_BASE: task.baseSha,
-        WORKBENCH_TREE: tree,
-        WORKBENCH_PLAN: path.join(dir, "plan.md"),
-        WORKBENCH_QA: path.join(dir, "qa.md"),
-        WORKBENCH_PR_FILE: path.join(dir, "pr.md"),
-        WORKBENCH_RECEIPT: path.join(dir, "receipt.json"),
-        WORKBENCH_CHANGED: changedFile,
-        WORKBENCH_REVIEW_OUT: outFile,
-        ...(prior?.ok && { WORKBENCH_PREVIOUS: previousFile }),
-      };
-      const cmd = r.command.map((a) => a.replaceAll("{plugin}", PLUGIN_ROOT));
-      const ran = await runReviewer(cmd, task.path, env, path.join(rdir, `${r.name}.log`));
-      let res = { key, name: r.name, tree, exit: ran.exit, ms: ran.ms, at: new Date().toISOString() };
-      let out = null;
-      try {
-        out = JSON.parse(fs.readFileSync(outFile, "utf8"));
-      } catch {}
-      const error = ran.exit !== 0 ? `exited ${ran.exit} (see reviews/${r.name}.log)` : !out ? "wrote no JSON to WORKBENCH_REVIEW_OUT" : invalidResult(out);
-      if (error) res = { ...res, ok: false, error };
-      else res = { ...res, ok: true, verdict: out.verdict, summary: String(out.summary || ""), findings: out.findings.map((f) => ({ ...f, escalate: !!f.escalate })) };
-      fs.writeFileSync(resultFile(ctx, task, r.name), JSON.stringify(res, null, 2) + "\n");
-      return [r.name, res, false];
+  // A reviewer's result counts as settled when it is current, completed, and every finding is answered as land
+  // requires; answers come from review.md, and a reviewer that runs again in this call starts with none.
+  const answersAtStart = answersIn(fs.existsSync(path.join(dir, "review.md")) ? fs.readFileSync(path.join(dir, "review.md"), "utf8") : "");
+  const settled = (name, res, fresh) => !!res && res.ok && res.key === reviewKey(ctx, task, list.find((x) => x.name === name), tree) && openFindings(findingsOf(name, res), fresh ? new Map() : answersAtStart).length === 0;
+  const runOne = async (r) => {
+    const key = reviewKey(ctx, task, r, tree);
+    const prior = readResult(ctx, task, r.name);
+    if (prior?.key === key && prior.ok && flags.fresh !== "true") return [r.name, prior, true];
+    const outFile = path.join(rdir, `${r.name}.out.json`);
+    fs.rmSync(outFile, { force: true });
+    // The reviewer's last completed round and the answers to it, so a rerun checks those findings and the change
+    // since then instead of starting a fresh search. check resets review.md on a new tree, so the answers come from
+    // the result file, where answer also records them.
+    const previousFile = path.join(rdir, `${r.name}.previous.json`);
+    fs.rmSync(previousFile, { force: true });
+    if (prior?.ok) {
+      fs.writeFileSync(previousFile, JSON.stringify({ tree: prior.tree, at: prior.at, verdict: prior.verdict, summary: prior.summary, findings: prior.findings, answers: prior.answers || {} }, null, 2) + "\n");
+    }
+    const env = {
+      WORKBENCH_REVIEWER: r.name,
+      WORKBENCH_TASK: task.name,
+      WORKBENCH_TASK_DIR: dir,
+      WORKBENCH_ROOT: ctx.root,
+      WORKBENCH_WORKTREE: task.path,
+      WORKBENCH_BASE: task.baseSha,
+      WORKBENCH_TREE: tree,
+      WORKBENCH_PLAN: path.join(dir, "plan.md"),
+      WORKBENCH_QA: path.join(dir, "qa.md"),
+      WORKBENCH_PR_FILE: path.join(dir, "pr.md"),
+      WORKBENCH_RECEIPT: path.join(dir, "receipt.json"),
+      WORKBENCH_CHANGED: changedFile,
+      WORKBENCH_REVIEW_OUT: outFile,
+      ...(prior?.ok && { WORKBENCH_PREVIOUS: previousFile }),
+    };
+    const cmd = r.command.map((a) => a.replaceAll("{plugin}", PLUGIN_ROOT));
+    const ran = await runReviewer(cmd, task.path, env, path.join(rdir, `${r.name}.log`));
+    let res = { key, name: r.name, tree, exit: ran.exit, ms: ran.ms, at: new Date().toISOString() };
+    let out = null;
+    try {
+      out = JSON.parse(fs.readFileSync(outFile, "utf8"));
+    } catch {}
+    const error = ran.exit !== 0 ? `exited ${ran.exit} (see reviews/${r.name}.log)` : !out ? "wrote no JSON to WORKBENCH_REVIEW_OUT" : invalidResult(out);
+    if (error) res = { ...res, ok: false, error };
+    else res = { ...res, ok: true, verdict: out.verdict, summary: String(out.summary || ""), findings: out.findings.map((f) => ({ ...f, escalate: !!f.escalate })) };
+    fs.writeFileSync(resultFile(ctx, task, r.name), JSON.stringify(res, null, 2) + "\n");
+    return [r.name, res, false];
+  };
+  // Run in waves: first every reviewer that waits on nothing (or on reviewers this change does not match), then each
+  // reviewer whose after names have settled, by the results this call produced or reused. The rest are deferred.
+  const matching = new Set(list.map((r) => r.name));
+  const waitsOn = (r) => (r.after || []).filter((n) => matching.has(n));
+  const done = [];
+  let pending = list;
+  for (;;) {
+    const ready = pending.filter((r) =>
+      waitsOn(r).every((n) => {
+        const got = done.find(([dn]) => dn === n);
+        return got && settled(n, got[1], !got[2]);
+      }),
+    );
+    if (!ready.length) break;
+    done.push(...(await Promise.all(ready.map(runOne))));
+    pending = pending.filter((r) => !ready.includes(r));
+  }
+  const deferred = pending.map((r) => ({
+    name: r.name,
+    waitsOn: waitsOn(r).filter((n) => {
+      const got = done.find(([dn]) => dn === n);
+      return !(got && settled(n, got[1], !got[2]));
     }),
-  );
+  }));
   const review = path.join(dir, "review.md");
   // A reviewer that ran again may reuse an id for another finding, so the answers to its last run go.
-  upsertReviewers(review, reviewerBlock(tree, done.map(([n, res]) => [n, res])), done.filter(([, , cached]) => !cached).map(([n]) => n));
+  upsertReviewers(review, reviewerBlock(tree, done.map(([n, res]) => [n, res]), deferred), done.filter(([, , cached]) => !cached).map(([n]) => n));
   const findings = done.filter(([, res]) => res.ok).flatMap(([n, res]) => findingsOf(n, res));
   const answers = answersIn(fs.readFileSync(review, "utf8"));
   const escalations = findings.filter((f) => f.escalate).map((f) => ({ id: f.id, title: f.title, detail: f.detail }));
@@ -903,8 +949,10 @@ async function cmdReview(ctx, task, flags) {
   if (failed.length) notes.push(`${failed.join(", ")} did not complete; fix the cause and run review again`);
   if (escalations.length) notes.push("ask the user about each escalation, one at a time with your recommendation, and record their answer with answer --kind human");
   if (findings.length) notes.push("answer every finding with the answer command: done (fixed; a blocking one must clear on the next review), not-needed (with the reason), or human (the user's words)");
+  if (deferred.length) notes.push(`${deferred.map((d) => `${d.name} waits on ${d.waitsOn.join(", ")}`).join("; ")}: settle those (answer every finding; a blocking one needs a fix and another review, or the user's answer), then run review again`);
   return {
     reviewers: done.map(([n, res, cached]) => ({ name: n, ok: res.ok, cached, ...(res.ok ? { verdict: res.verdict, findings: res.findings.length } : { error: res.error }) })),
+    ...(deferred.length && { deferred }),
     escalations,
     open: openFindings(findings, answers).map((o) => o.id),
     review,
@@ -919,8 +967,10 @@ function reviewGate(ctx, task, tree) {
   const findings = [];
   for (const r of list) {
     const res = readResult(ctx, task, r.name);
-    if (!res) fail(`reviewer ${r.name} has not run on this change; run review`);
-    if (res.key !== reviewKey(ctx, task, r, tree)) fail(`reviewer ${r.name}'s result is stale (the tree, the base, the reviewer or one of its inputs changed); run review`);
+    const waits = (r.after || []).filter((n) => list.some((x) => x.name === n));
+    const hint = waits.length ? ` (it runs once ${waits.join(", ")} ${waits.length === 1 ? "settles" : "settle"})` : "";
+    if (!res) fail(`reviewer ${r.name} has not run on this change; run review${hint}`);
+    if (res.key !== reviewKey(ctx, task, r, tree)) fail(`reviewer ${r.name}'s result is stale (the tree, the base, the reviewer or one of its inputs changed); run review${hint}`);
     if (!res.ok) fail(`reviewer ${r.name} did not complete (${res.error}); fix the cause and run review`);
     findings.push(...findingsOf(r.name, res));
   }
