@@ -800,6 +800,79 @@ test("a lock whose process is alive is kept however old; a dead process's lock i
   assert.equal(fs.existsSync(lock), false);
 });
 
+// Moves main on the remote with one commit writing `file`.
+function moveMain(remote, file, text) {
+  const other = forge(remote);
+  fs.writeFileSync(path.join(other, file), text);
+  git(other, "add", ".");
+  git(other, "commit", "-qm", `chore: move main (${file})`);
+  git(other, "push", "-q", "origin", "main");
+}
+const baseMovedConflicts = (dir) => {
+  const f = path.join(dir, ".git", "workbench.json");
+  fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, "utf8")), baseMoved: "conflicts" }));
+};
+
+test("baseMoved conflicts: land pushes over a moved base that does not conflict, with no new check or review", () => {
+  const { dir, remote } = prRepo("me/");
+  baseMovedConflicts(dir);
+  const s = begin(dir, "bm1");
+  fs.writeFileSync(path.join(s.task.path, "mine.txt"), "mine\n");
+  run(["check", "bm1"], dir);
+  passReview(dir, "bm1");
+  writePr(dir, "bm1");
+  moveMain(remote, "theirs.txt", "theirs\n");
+  const l = run(["land", "bm1", "--message", "feat: mine", "--no-pr", "true"], dir);
+  assert.equal(l.state, "pushed");
+  assert.deepEqual(l.baseMoved, { behind: 1, conflicts: [] });
+  assert.equal(fs.existsSync(path.join(s.task.path, "theirs.txt")), false); // the base stayed out of the branch
+});
+
+test("baseMoved conflicts: a conflicting base is merged in and land stops for check and review; sync names the files first", () => {
+  const { dir, remote } = prRepo("me/");
+  baseMovedConflicts(dir);
+  const s = begin(dir, "bm2");
+  fs.writeFileSync(path.join(s.task.path, "a.txt"), "mine\n");
+  run(["check", "bm2"], dir);
+  passReview(dir, "bm2");
+  writePr(dir, "bm2");
+  moveMain(remote, "a.txt", "theirs\n");
+  const sy = run(["sync", "bm2"], dir);
+  assert.deepEqual(sy.taskBase, { behind: 1, conflicts: ["a.txt"] });
+  assert.match(sy.note, /conflicts with this task in a.txt/);
+  assert.throws(() => run(["land", "bm2", "--message", "feat: a", "--no-pr", "true"], dir), /integrating origin\/main failed; resolve/);
+  assert.equal(git(remote, "branch", "--list", "me/bm2"), "");
+});
+
+test("baseMoved conflicts: a base more than maxBehind commits ahead is integrated even without conflicts", () => {
+  const { dir, remote } = prRepo("me/");
+  const f = path.join(dir, ".git", "workbench.json");
+  fs.writeFileSync(f, JSON.stringify({ ...JSON.parse(fs.readFileSync(f, "utf8")), baseMoved: "conflicts", maxBehind: 1 }));
+  const s = begin(dir, "bm4");
+  fs.writeFileSync(path.join(s.task.path, "mine.txt"), "mine\n");
+  run(["check", "bm4"], dir);
+  passReview(dir, "bm4");
+  writePr(dir, "bm4");
+  moveMain(remote, "t1.txt", "1\n");
+  moveMain(remote, "t2.txt", "2\n");
+  assert.equal(run(["land", "bm4", "--message", "feat: mine", "--no-pr", "true"], dir).state, "base-moved");
+  assert.ok(fs.existsSync(path.join(s.task.path, "t2.txt")));
+  assert.throws(() => run(["status"], repo({ mode: "pr", maxBehind: -1 })), /maxBehind must be a whole number/);
+});
+
+test("without baseMoved, land still integrates every moved base; sync reports a clean base as no conflicts", () => {
+  const { dir, remote } = prRepo("me/");
+  const s = begin(dir, "bm3");
+  fs.writeFileSync(path.join(s.task.path, "mine.txt"), "mine\n");
+  run(["check", "bm3"], dir);
+  passReview(dir, "bm3");
+  writePr(dir, "bm3");
+  moveMain(remote, "theirs.txt", "theirs\n");
+  assert.deepEqual(run(["sync", "bm3"], dir).taskBase, { behind: 1, conflicts: [] });
+  assert.equal(run(["land", "bm3", "--message", "feat: mine", "--no-pr", "true"], dir).state, "base-moved");
+  assert.throws(() => run(["status"], repo({ mode: "pr", baseMoved: "never" })), /baseMoved must be integrate or conflicts/);
+});
+
 test("a concerted land pushes no repository when a sibling's base moved after the gates passed", () => {
   const hub = prRepo("me/");
   const app = prRepo("me/");

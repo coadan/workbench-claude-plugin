@@ -28,7 +28,7 @@ Commands are argument arrays, run without a shell. Add `branchPrefix` (a task's 
 
 ## Work a task
 
-1. **Sync and read.** Run `sync` and read the recent commits it returns, before planning. Repeat after compaction and before delegating.
+1. **Sync and read.** Run `sync` and read the recent commits it returns, before planning. Inside a task, its `taskBase` lists the files the moved base would conflict on: merge the base and resolve them before the forge reports the conflict. Repeat after compaction and before delegating.
 2. **Start.** In a session Claude Code already put in a worktree (`.claude/worktrees/<name>`), run `adopt <name>` there. Otherwise run `start <name>` from the primary checkout. Pick `<name>` for the feature, not the session: the same `<name>` in every repository. Work only in the task's worktree; never edit the primary checkout for a task.
 3. **Write the task's data, then sync.** The task's data is the front matter of `.workbench/tasks/<name>/plan.md`, and no command takes it as flags:
    ```markdown

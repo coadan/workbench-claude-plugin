@@ -111,6 +111,8 @@ function loadConfig(root) {
     if (fs.existsSync(file)) {
       const raw = JSON.parse(fs.readFileSync(file, "utf8"));
       if (!["local", "direct", "pr"].includes(raw.mode)) fail(`${file}: mode must be local, direct or pr`);
+      if (raw.baseMoved !== undefined && !["integrate", "conflicts"].includes(raw.baseMoved)) fail(`${file}: baseMoved must be integrate or conflicts`);
+      if (raw.maxBehind !== undefined && !(Number.isInteger(raw.maxBehind) && raw.maxBehind >= 0)) fail(`${file}: maxBehind must be a whole number of commits, 0 or more`);
       return {
         file,
         mode: raw.mode,
@@ -118,6 +120,9 @@ function loadConfig(root) {
         remote: raw.remote || "origin",
         branchPrefix: raw.branchPrefix ?? "claude/",
         integrate: raw.integrate || "merge", // merge | rebase: how a moved base is brought in
+        // integrate | conflicts: in pr mode, whether land brings in every moved base, or only one that conflicts
+        baseMoved: raw.baseMoved || "integrate",
+        maxBehind: raw.maxBehind ?? 10, // with baseMoved conflicts: further behind than this, land integrates anyway
         prepare: raw.hooks?.prepare || [],
         check: raw.hooks?.check || [],
         merged: raw.hooks?.merged || [], // run once the task's change is on the base branch
@@ -482,9 +487,15 @@ function cmdSync(ctx, task) {
   const counts = tryGit(ctx.root, "rev-list", "--left-right", "--count", `HEAD...${ref}`).out.split(/\s+/);
   const recent = git(ctx.root, "log", "--oneline", "-8", ref);
   const out = { base: ref, baseSha: base, primaryHead: head, ahead: Number(counts[0] || 0), behind: Number(counts[1] || 0), ...(follow && { follow }), recent, ...(task && { task: task.name, branch: task.branch, note: applied }) };
+  // The task against the base: how far behind, and the files a merge of the base would conflict on.
+  if (task && fs.existsSync(task.path)) {
+    const b = baseState(ctx, task);
+    out.taskBase = { behind: b.behind, conflicts: b.conflicts };
+    if (b.conflicts?.length) out.note = [out.note, `the base conflicts with this task in ${b.conflicts.join(", ")}: merge ${ref} in the worktree and resolve, then check, review and land`].filter(Boolean).join("; ");
+  }
   if (!task || ctx.cfg.mode !== "pr" || !fs.existsSync(path.join(taskDir(ctx, task.name), "pr.md"))) return out;
   const open = openPrFor(task);
-  if (!open) return { ...out, pr: null, note: [applied, "no open PR for this task; land opens it"].filter(Boolean).join("; ") };
+  if (!open) return { ...out, pr: null, note: [out.note, "no open PR for this task; land opens it"].filter(Boolean).join("; ") };
   return withLock(ctx, () => {
     const prMd = readPrMd(ctx, task);
     if (task.prSynced !== prMd.hash) prReadersGate(ctx, task);
@@ -1005,6 +1016,23 @@ function cmdPut(ctx, task, kind, text) {
 }
 
 // Bring a moved base into the task branch. Returns true when it moved.
+// Where the task stands against the fetched base, without touching the worktree: { tip, moved, behind, conflicts }.
+// conflicts lists the files a merge of the base into HEAD would conflict on (git merge-tree, git 2.38+); null when
+// git cannot tell.
+function baseState(ctx, task) {
+  const tip = git(ctx.root, "rev-parse", task.base);
+  const moved = tip !== task.baseSha && !tryGit(task.path, "merge-base", "--is-ancestor", tip, "HEAD").ok;
+  if (!moved) return { tip, moved: false, behind: 0, conflicts: [] };
+  const behind = Number(tryGit(task.path, "rev-list", "--count", `HEAD..${tip}`).out || 0);
+  // Uncommitted work counts: a throwaway commit of the working tree (as check binds it), referenced by no branch.
+  const tree = treeOf(task.path);
+  const head = tree === git(task.path, "rev-parse", "HEAD^{tree}") ? "HEAD" : git(task.path, "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", "HEAD", "-m", "workbench: conflict preview");
+  const r = spawnSync("git", ["merge-tree", "--write-tree", "--name-only", "--no-messages", head, tip], { cwd: task.path, encoding: "utf8" });
+  if (r.status === 0) return { tip, moved, behind, conflicts: [] };
+  if (r.status === 1) return { tip, moved, behind, conflicts: r.stdout.split("\n").slice(1).filter(Boolean) };
+  return { tip, moved, behind, conflicts: null };
+}
+
 function integrateBase(ctx, task) {
   fetchBase(ctx);
   const tip = git(ctx.root, "rev-parse", task.base);
@@ -1067,6 +1095,14 @@ function prepareLand(ctx, task, flags) {
     writeTask(ctx, task);
     return { stop: { state: task.state, note: `${ctx.cfg.remote}/${task.branch} had commits this worktree lacked (review suggestions, or fixes pushed from elsewhere); they were merged in. Run check and review again, then land` } };
   }
+  // baseMoved: conflicts — a base that moved without conflicting, by maxBehind commits at most, stays out of the
+  // branch, so its check and review stand; the forge merges it. A conflicting base, or one further ahead, comes in as
+  // before, for the author to resolve where needed and check again.
+  if (ctx.cfg.mode === "pr" && ctx.cfg.baseMoved === "conflicts") {
+    fetchBase(ctx);
+    const b = baseState(ctx, task);
+    if (b.moved && b.conflicts && !b.conflicts.length && b.behind <= ctx.cfg.maxBehind) return { head: git(task.path, "rev-parse", "HEAD"), prMd, baseMoved: { behind: b.behind, conflicts: [] } };
+  }
   if (integrateBase(ctx, task)) {
     task.state = "base-moved";
     writeTask(ctx, task);
@@ -1076,7 +1112,7 @@ function prepareLand(ctx, task, flags) {
 }
 
 // Deliver a prepared commit by the policy's mode.
-function deliver(ctx, task, flags, { head, prMd }) {
+function deliver(ctx, task, flags, { head, prMd, baseMoved }) {
   if (ctx.cfg.mode === "local") {
     const r = tryGit(ctx.root, "merge", "--ff-only", head);
     if (!r.ok) fail(`fast-forward of ${ctx.cfg.branch} in the primary checkout failed: ${r.err}`);
@@ -1094,7 +1130,7 @@ function deliver(ctx, task, flags, { head, prMd }) {
   task.state = "pushed";
   task.pushed = head;
   writeTask(ctx, task);
-  const out = { state: task.state, branch: task.branch, head };
+  const out = { state: task.state, branch: task.branch, head, ...(baseMoved && { baseMoved }) };
   if (flags.noPr) return { ...out, note: "pushed; run land in this repository's own session to open its PR there" };
   const pr = syncPr(ctx, task, prMd, flags);
   writeTask(ctx, task);
