@@ -1114,6 +1114,91 @@ test("a hooks.review entry with an unknown input, a bad name or no command is re
   assert.throws(bad({ name: "x", command: "true" }), /command must be a non-empty array/);
 });
 
+// A reviewer that fails with one blocking finding until the worktree holds fixed.txt, then passes.
+function fixable(name) {
+  const fail = { verdict: "fail", summary: "broken", findings: [{ id: "F1", severity: "blocking", escalate: false, title: "broken", detail: "d" }] };
+  const code = `const fs=require("fs");const e=process.env;fs.appendFileSync(e.WORKBENCH_COUNT+"/${name}.runs","x");fs.writeFileSync(e.WORKBENCH_REVIEW_OUT, fs.existsSync(e.WORKBENCH_WORKTREE+"/fixed.txt")?${JSON.stringify(JSON.stringify(pass))}:process.argv[1]);`;
+  return { name, command: ["node", "-e", code, JSON.stringify(fail)] };
+}
+
+test("a reviewer with after waits until the reviewers it names settle, then runs in the same review call", async () => {
+  const dir = reviewRepo([fixable("code"), { ...reviewer("qa", pass), after: ["code"] }]);
+  const s = begin(dir, "af1");
+  fs.writeFileSync(path.join(s.task.path, "b.txt"), "b\n");
+  run(["check", "af1"], dir);
+  passReview(dir, "af1");
+  const first = await run(["review", "af1"], dir);
+  assert.deepEqual(first.reviewers.map((x) => [x.name, x.verdict]), [["code", "fail"]]);
+  assert.deepEqual(first.deferred, [{ name: "qa", waitsOn: ["code"] }]);
+  assert.match(first.note, /qa waits on code/);
+  assert.equal(runs(dir, "qa"), 0);
+  assert.match(reviewMd(dir, "af1"), /### qa: deferred/);
+  assert.throws(() => run(["land", "af1", "--message", "feat: b"], dir), /reviewer qa has not run on this change; run review \(it runs once code settles\)/);
+  fs.writeFileSync(path.join(s.task.path, "fixed.txt"), "fixed\n");
+  run(["check", "af1"], dir);
+  passReview(dir, "af1");
+  const second = await run(["review", "af1"], dir);
+  assert.deepEqual(second.reviewers.map((x) => [x.name, x.verdict]), [["code", "pass"], ["qa", "pass"]]);
+  assert.equal(second.deferred, undefined);
+  assert.equal(runs(dir, "code"), 2);
+  assert.equal(runs(dir, "qa"), 1);
+  assert.equal(run(["land", "af1", "--message", "feat: b"], dir).state, "landed");
+});
+
+test("answering a prerequisite's findings settles it, so the next review runs the waiting reviewer on the cached result", async () => {
+  const advice = { verdict: "pass", summary: "ok", findings: [{ id: "F1", severity: "recommendation", escalate: false, title: "rename", detail: "d" }] };
+  const dir = reviewRepo([reviewer("code", advice), { ...reviewer("qa", pass), after: ["code"] }]);
+  const s = begin(dir, "af2");
+  fs.writeFileSync(path.join(s.task.path, "b.txt"), "b\n");
+  run(["check", "af2"], dir);
+  passReview(dir, "af2");
+  assert.deepEqual((await run(["review", "af2"], dir)).deferred, [{ name: "qa", waitsOn: ["code"] }]);
+  run(["answer", "af2", "--id", "code/F1", "--kind", "not-needed", "--text", "the name is the domain's"], dir);
+  const r = await run(["review", "af2"], dir);
+  assert.deepEqual(r.reviewers.map((x) => [x.name, x.cached]), [["code", true], ["qa", false]]);
+  assert.match(reviewMd(dir, "af2"), /^- code\/F1: not-needed:/m);
+  assert.equal(run(["land", "af2", "--message", "feat: b"], dir).state, "landed");
+});
+
+test("a prerequisite that did not complete keeps the waiting reviewer deferred; --fresh true reruns both once it passes", async () => {
+  const dir = reviewRepo([{ name: "code", command: ["node", "-e", "process.exit(2)"] }, { ...reviewer("qa", pass), after: ["code"] }]);
+  const s = begin(dir, "af4");
+  fs.writeFileSync(path.join(s.task.path, "b.txt"), "b\n");
+  run(["check", "af4"], dir);
+  passReview(dir, "af4");
+  const r = await run(["review", "af4"], dir);
+  assert.deepEqual(r.deferred, [{ name: "qa", waitsOn: ["code"] }]);
+  assert.equal(runs(dir, "qa"), 0);
+  const cfg = path.join(dir, ".git", "workbench.json");
+  const c = JSON.parse(fs.readFileSync(cfg, "utf8"));
+  c.hooks.review[0] = reviewer("code", pass);
+  fs.writeFileSync(cfg, JSON.stringify(c));
+  const again = await run(["review", "af4", "--fresh", "true"], dir);
+  assert.deepEqual(again.reviewers.map((x) => [x.name, x.verdict]), [["code", "pass"], ["qa", "pass"]]);
+});
+
+test("a reviewer named in after that does not match the change is not waited on", async () => {
+  const dir = reviewRepo([reviewer("docs", pass, ["docs/**"]), { ...reviewer("qa", pass), after: ["docs"] }]);
+  const s = begin(dir, "af3");
+  fs.writeFileSync(path.join(s.task.path, "b.txt"), "b\n");
+  run(["check", "af3"], dir);
+  passReview(dir, "af3");
+  const r = await run(["review", "af3"], dir);
+  assert.deepEqual(r.reviewers.map((x) => x.name), ["qa"]);
+  assert.equal(runs(dir, "docs"), 0);
+});
+
+test("a hooks.review after that names no reviewer, the reviewer itself or a cycle is refused", () => {
+  const bad = (review) => () => run(["status"], repo({ mode: "local", hooks: { review } }));
+  const r = (name, after) => ({ name, command: ["true"], ...(after && { after }) });
+  assert.throws(bad([r("qa", "code"), r("code")]), /qa: after must be a non-empty array of reviewer names/);
+  assert.throws(bad([r("qa", [])]), /after must be a non-empty array/);
+  assert.throws(bad([r("qa", ["code"])]), /after names "code", which is not a registered reviewer/);
+  assert.throws(bad([r("qa", ["qa"])]), /after names the reviewer itself/);
+  assert.throws(bad([r("a", ["b"]), r("b", ["c"]), r("c", ["a"])]), /after forms a cycle: a -> b -> c -> a/);
+  assert.doesNotThrow(bad([r("code"), r("adr"), r("qa", ["code", "adr"])]));
+});
+
 test("a reviewer that fails or writes no valid result fails review, and land refuses until it completes", async () => {
   const broken = { name: "broken", command: ["node", "-e", "process.exit(2)"] };
   const bad = { name: "bad", command: ["node", "-e", `require("fs").writeFileSync(process.env.WORKBENCH_REVIEW_OUT, '{"verdict":"maybe"}')`] };
