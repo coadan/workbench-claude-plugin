@@ -24,6 +24,11 @@
 //                                   Claude Code, print the gh pr create command instead of opening it)
 //   land [name] --merged <sha>      after a PR merged: confirm, clean up and run hooks.merged; on a landed
 //                                   task, run hooks.merged again (after one failed)
+//   wait [name] --until pr|merged [--timeout <30m>]
+//                                   (pr mode) return once the task's branch has a PR (pr) or that PR merged
+//                                   (merged, with the sha land --merged takes); asks the forge at once, then
+//                                   every 1 to 5 minutes; fails on a timeout or a PR closed unmerged; writes
+//                                   nothing, so run it in the background to wait without a turn per check
 //   abandon <name>                  remove a task's clean worktree, keep its evidence
 //   context [--hook <event>]        short context for hooks (silent when unconfigured); at a session start it
 //                                   fetches and follows the base first; --hook prints it
@@ -1373,6 +1378,51 @@ function cmdAbandon(ctx, task) {
   });
 }
 
+// ---------------------------------------------------------------- wait
+
+const WAIT_UNTIL = ["pr", "merged"];
+
+// "90s", "30m", "2h" (a bare number is minutes) as milliseconds.
+function duration(text) {
+  const m = String(text).match(/^(\d+)([smh]?)$/);
+  if (!m || Number(m[1]) === 0) fail(`--timeout takes a positive duration such as 90s, 30m or 2h, not ${text}`);
+  return Number(m[1]) * { s: 1000, m: 60000, h: 3600000 }[m[2] || "m"];
+}
+
+// Wait until a pr-mode task's branch has a PR (until pr) or that PR merged (until merged), asking the forge at once
+// and then at an interval that doubles from a minute to five. A session runs it in the background to wait without a
+// turn per check, and wakes when it returns. Read-only: the task may be another session's, so it writes no task file.
+async function cmdWait(ctx, task, flags) {
+  if (ctx.cfg.mode !== "pr") fail(`wait follows a pull request; ${ctx.root} is in ${ctx.cfg.mode} mode`);
+  if (!WAIT_UNTIL.includes(flags.until)) fail(`--until takes ${WAIT_UNTIL.join(" or ")}`);
+  const limit = flags.timeout ?? "30m";
+  const timeout = duration(limit);
+  const first = Number(process.env.WORKBENCH_WAIT_POLL_MS) || 60000;
+  const started = Date.now();
+  let interval = first;
+  let seen = "no PR";
+  for (;;) {
+    const v = forge(ctx.root, "pr", "view", task.pr || task.branch, "--json", "url,state,mergeCommit");
+    if (v.ok) {
+      const pr = JSON.parse(v.out);
+      seen = `${pr.url} ${pr.state}`;
+      const met = { until: flags.until, met: true, task: task.name, branch: task.branch, pr: pr.url, state: pr.state };
+      if (flags.until === "pr") return met;
+      if (pr.state === "MERGED") {
+        const sha = pr.mergeCommit?.oid;
+        if (!sha) fail(`${pr.url} merged, but the forge named no merge commit; find it on ${ctx.cfg.branch}, then run land ${task.name} --merged <sha>`);
+        return { ...met, merged: sha, next: `land ${task.name} --merged ${sha}` };
+      }
+      if (pr.state === "CLOSED") fail(`${pr.url} was closed without merging`);
+    } else if (/ENOENT/.test(v.err)) fail(`the forge CLI is not installed or not on PATH: ${v.err}`);
+    else if (!/no pull requests found/i.test(v.err)) seen = `the forge CLI failed: ${v.err}`; // a passing failure: ask again
+    const left = started + timeout - Date.now();
+    if (left <= 0) fail(`${flags.until === "pr" ? "no PR" : "no merge"} for ${task.name} (${task.branch}) within ${limit}; last seen: ${seen}`);
+    await new Promise((r) => setTimeout(r, Math.min(interval, left)));
+    interval = Math.min(interval * 2, first * 5);
+  }
+}
+
 function cmdContext(cwd, { follow = false } = {}) {
   const root = primaryRoot(cwd);
   if (!root) return "";
@@ -1601,6 +1651,11 @@ export function run(argv, cwd = process.cwd(), io = {}) {
       if (flags.repo.length) fail("review runs in one repository at a time; run it in each task's worktree");
       const ctx = ctxFor(cwd);
       return cmdReview(ctx, resolveTask(ctx, args[0], cwd), flags);
+    }
+    case "wait": {
+      if (flags.repo.length) fail("wait follows one repository's PR; run one wait per repository");
+      const ctx = ctxFor(cwd);
+      return cmdWait(ctx, resolveTask(ctx, args[0], cwd), flags);
     }
     case "answer": {
       const ctx = ctxFor(cwd);

@@ -16,12 +16,29 @@ export function install() {
   process.env.FAKE_GH_STATE = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "fake-gh-")), "state.json");
 }
 
-// The forge merged the PR on <branch> at <head> and deleted the branch: the PR keeps its head commit.
-export function merged(remote, branch, head) {
+// The forge merged the PR on <branch> at <head> and deleted the branch: the PR keeps its head commit, and names
+// the merge commit <merge> when one is given.
+export function merged(remote, branch, head, merge) {
   const state = read();
-  Object.assign(state.prs[`${remote}#${branch}`], { state: "MERGED", headRefOid: head });
-  fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(state, null, 2));
+  Object.assign(state.prs[`${remote}#${branch}`], { state: "MERGED", headRefOid: head }, merge ? { mergeCommit: { oid: merge } } : {});
+  write(state);
 }
+
+// Someone opened a PR on <branch> outside this test's land (another session, the forge's own page).
+export function opened(remote, branch, url = `https://forge.example/pull/${branch}`) {
+  const state = read();
+  state.prs[`${remote}#${branch}`] = { url, state: "OPEN" };
+  write(state);
+}
+
+// The PR on <branch> was closed without merging.
+export function closed(remote, branch) {
+  const state = read();
+  state.prs[`${remote}#${branch}`].state = "CLOSED";
+  write(state);
+}
+
+const write = (state) => fs.writeFileSync(process.env.FAKE_GH_STATE, JSON.stringify(state, null, 2));
 
 export const read = () => (fs.existsSync(process.env.FAKE_GH_STATE) ? JSON.parse(fs.readFileSync(process.env.FAKE_GH_STATE, "utf8")) : { prs: {}, calls: [] });
 
@@ -34,7 +51,7 @@ function main(argv) {
   let code = 0;
   if (verb === "view") {
     const pr = state.prs[`${origin}#${target}`] || Object.values(state.prs).find((p) => p.url === target);
-    if (pr) console.log(JSON.stringify({ url: pr.url, state: pr.state, headRefOid: pr.headRefOid }));
+    if (pr) console.log(JSON.stringify({ url: pr.url, state: pr.state, headRefOid: pr.headRefOid, mergeCommit: pr.mergeCommit ?? null }));
     else {
       console.error(`no pull requests found for branch "${target}"`);
       code = 1;

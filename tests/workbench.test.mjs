@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { install, merged, read as forgeState } from "./fake-gh.mjs";
+import { closed, install, merged, opened, read as forgeState } from "./fake-gh.mjs";
 import { run } from "../scripts/workbench.mjs";
 
 const git = (cwd, ...a) => execFileSync("git", a, { cwd, encoding: "utf8" }).trim();
@@ -1414,4 +1414,102 @@ test("land --merged brings the primary checkout to the merge before hooks.merged
   assert.equal(git(dir, "rev-parse", "HEAD"), sha);
   assert.equal(fs.readFileSync(out, "utf8").trim(), sha);
   assert.equal(fs.readFileSync(path.join(dir, "y.txt"), "utf8"), "y\n");
+});
+
+// wait polls fast in tests; the shipped interval starts at a minute.
+const withPoll = async (ms, fn) => {
+  process.env.WORKBENCH_WAIT_POLL_MS = String(ms);
+  try {
+    return await fn();
+  } finally {
+    delete process.env.WORKBENCH_WAIT_POLL_MS;
+  }
+};
+const later = (ms, fn) => new Promise((r) => setTimeout(() => r(fn()), ms));
+
+test("wait --until pr returns once a PR opens on the task's branch, and writes no task file", async () => {
+  const { dir, remote } = prRepo();
+  begin(dir, "w1");
+  const { branch } = readTask(dir, "w1");
+  const before = fs.readFileSync(taskFile(dir, "w1"), "utf8");
+  const out = await withPoll(20, () => Promise.all([run(["wait", "w1", "--until", "pr", "--timeout", "10s"], dir), later(120, () => opened(remote, branch))]));
+  assert.deepEqual(out[0], { until: "pr", met: true, task: "w1", branch, pr: `https://forge.example/pull/${branch}`, state: "OPEN" });
+  assert.ok(forgeState().calls.filter((c) => c[1] === "view" && c[2] === branch).length >= 2, "it asked again after the first miss");
+  assert.equal(fs.readFileSync(taskFile(dir, "w1"), "utf8"), before);
+});
+
+test("wait --until pr is met at once by a PR that already exists, even a merged one", async () => {
+  const { dir, remote } = prRepo();
+  begin(dir, "w2");
+  const { branch } = readTask(dir, "w2");
+  opened(remote, branch);
+  merged(remote, branch, "abc", "def");
+  const out = await run(["wait", "w2", "--until", "pr"], dir);
+  assert.equal(out.state, "MERGED");
+});
+
+test("wait --until merged returns the merge commit land --merged takes", async () => {
+  const { dir, remote } = prRepo();
+  begin(dir, "w3");
+  const { branch } = readTask(dir, "w3");
+  opened(remote, branch);
+  const out = await withPoll(20, () => Promise.all([run(["wait", "w3", "--until", "merged", "--timeout", "10s"], dir), later(120, () => merged(remote, branch, "head1", "merge1"))]));
+  assert.equal(out[0].merged, "merge1");
+  assert.equal(out[0].next, "land w3 --merged merge1");
+});
+
+test("wait --until merged fails on a PR closed without merging", async () => {
+  const { dir, remote } = prRepo();
+  begin(dir, "w4");
+  const { branch } = readTask(dir, "w4");
+  opened(remote, branch);
+  closed(remote, branch);
+  await assert.rejects(run(["wait", "w4", "--until", "merged"], dir), /closed without merging/);
+});
+
+test("wait fails at its timeout, naming what it last saw", async () => {
+  const { dir, remote } = prRepo();
+  begin(dir, "w5");
+  const { branch } = readTask(dir, "w5");
+  opened(remote, branch);
+  const t0 = Date.now();
+  await withPoll(200, () => assert.rejects(run(["wait", "w5", "--until", "merged", "--timeout", "1s"], dir), /no merge for w5 .* within 1s; last seen: .* OPEN/));
+  assert.ok(Date.now() - t0 < 3000, "it stops at the timeout, not at the next interval");
+});
+
+test("wait refuses local mode, a missing or unknown --until, a bad --timeout and --repo", async () => {
+  const local = repo({ mode: "local", hooks: { check: [checkOk] } });
+  begin(local, "w6");
+  await assert.rejects(async () => run(["wait", "w6", "--until", "pr"], local), /local mode/);
+  const { dir } = prRepo();
+  begin(dir, "w7");
+  await assert.rejects(async () => run(["wait", "w7"], dir), /--until takes pr or merged/);
+  await assert.rejects(async () => run(["wait", "w7", "--until", "green"], dir), /--until takes pr or merged/);
+  for (const bad of ["0m", "soon", "5d"]) await assert.rejects(async () => run(["wait", "w7", "--until", "pr", "--timeout", bad], dir), /positive duration/);
+  assert.throws(() => run(["wait", "w7", "--until", "pr", "--repo", local], dir), /one wait per repository/);
+});
+
+test("wait fails at once when the forge CLI is missing, and keeps asking through a passing gh failure", async () => {
+  const { dir } = prRepo();
+  begin(dir, "w8");
+  const gh = process.env.WORKBENCH_GH;
+  process.env.WORKBENCH_GH = path.join(dir, "no-such-gh");
+  try {
+    await assert.rejects(run(["wait", "w8", "--until", "pr", "--timeout", "10s"], dir), /not installed or not on PATH/);
+  } finally {
+    process.env.WORKBENCH_GH = gh;
+  }
+  // A gh that fails once (a network blip), then answers with an open PR.
+  const flaky = path.join(dir, "flaky-gh.mjs");
+  const mark = path.join(dir, "failed-once");
+  fs.writeFileSync(flaky, `#!/usr/bin/env node\nimport fs from "node:fs";\nif (!fs.existsSync(${JSON.stringify(mark)})) { fs.writeFileSync(${JSON.stringify(mark)}, ""); console.error("HTTP 502"); process.exit(1); }\nconsole.log(JSON.stringify({ url: "https://forge.example/pull/flaky", state: "OPEN", mergeCommit: null }));\n`);
+  fs.chmodSync(flaky, 0o755);
+  process.env.WORKBENCH_GH = flaky;
+  try {
+    const out = await withPoll(20, () => run(["wait", "w8", "--until", "pr", "--timeout", "10s"], dir));
+    assert.equal(out.pr, "https://forge.example/pull/flaky");
+    assert.ok(fs.existsSync(mark), "the first call failed and wait asked again");
+  } finally {
+    process.env.WORKBENCH_GH = gh;
+  }
 });
