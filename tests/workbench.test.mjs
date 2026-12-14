@@ -1513,3 +1513,58 @@ test("wait fails at once when the forge CLI is missing, and keeps asking through
     process.env.WORKBENCH_GH = gh;
   }
 });
+
+// ---------------------------------------------------------------- a base merged in by hand
+
+// Task <name> with mine.txt committed in its worktree, on a base that then moves by one commit (far.txt).
+function handMergeSetup(name) {
+  const { dir, remote } = prRepo("me/");
+  const s = begin(dir, name, "mine.txt");
+  const wt = s.task.path;
+  fs.writeFileSync(path.join(wt, "mine.txt"), "mine\n");
+  git(wt, "add", ".");
+  git(wt, "commit", "-qm", "feat: mine");
+  const old = readTask(dir, name).baseSha;
+  const tip = pushToBase(remote);
+  git(dir, "fetch", "-q", "origin");
+  return { dir, wt, old, tip };
+}
+
+test("check moves the task's base to the base a branch merged by hand, so only the task's files count", () => {
+  const { dir, wt, tip } = handMergeSetup("hm1");
+  git(wt, "merge", "-q", "--no-edit", "origin/main");
+  const c = run(["check", "hm1"], dir);
+  assert.equal(c.receipt.base, tip);
+  assert.equal(readTask(dir, "hm1").baseSha, tip);
+  assert.deepEqual(c.receipt.outOfScope, []); // far.txt came with the base, not with the task
+  assert.match(c.note, /base moved there/);
+  assert.match(fs.readFileSync(c.review, "utf8"), new RegExp(`^Base: ${tip}$`, "m"));
+});
+
+test("sync moves the task's base to a base merged by hand and asks for check and review again", () => {
+  const { dir, wt, tip } = handMergeSetup("hm2");
+  git(wt, "merge", "-q", "--no-edit", "origin/main");
+  const s = run(["sync", "hm2"], dir);
+  assert.equal(readTask(dir, "hm2").baseSha, tip);
+  assert.match(s.note, /base moved there, so run check and review again/);
+  assert.equal(run(["sync", "hm2"], dir).note?.includes("base moved there") ?? false, false); // once only
+});
+
+test("a base that moved but is not in the branch is not adopted", () => {
+  const { dir, old } = handMergeSetup("hm3");
+  const c = run(["check", "hm3"], dir);
+  assert.equal(c.receipt.base, old);
+  assert.equal(readTask(dir, "hm3").baseSha, old);
+  assert.equal(c.note, undefined);
+});
+
+test("land after a base merged by hand gates on the merged base and pushes", () => {
+  const { dir, wt, tip } = handMergeSetup("hm4");
+  git(wt, "merge", "-q", "--no-edit", "origin/main");
+  run(["check", "hm4"], dir);
+  passReview(dir, "hm4");
+  writePr(dir, "hm4");
+  const l = run(["land", "hm4", "--message", "feat: mine", "--no-pr", "true"], dir);
+  assert.equal(l.state, "pushed");
+  assert.equal(readTask(dir, "hm4").baseSha, tip);
+});

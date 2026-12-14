@@ -513,6 +513,8 @@ function cmdSync(ctx, task) {
   const out = { base: ref, baseSha: base, primaryHead: head, ahead: Number(counts[0] || 0), behind: Number(counts[1] || 0), ...(follow && { follow }), recent, ...(task && { task: task.name, branch: task.branch, note: applied }) };
   // The task against the base: how far behind, and the files a merge of the base would conflict on.
   if (task && fs.existsSync(task.path)) {
+    const caughtUp = withLock(ctx, () => catchUpBase(ctx, task));
+    if (caughtUp) out.note = [out.note, `the branch holds ${task.base} @ ${caughtUp.slice(0, 7)}; the task's base moved there, so run check and review again`].filter(Boolean).join("; ");
     const b = baseState(ctx, task);
     out.taskBase = { behind: b.behind, conflicts: b.conflicts };
     if (b.conflicts?.length) out.note = [out.note, `the base conflicts with this task in ${b.conflicts.join(", ")}: merge ${ref} in the worktree and resolve, then check, review and land`].filter(Boolean).join("; ");
@@ -657,6 +659,7 @@ function cmdAdopt(ctx, name, cwd) {
 function cmdCheck(ctx, task) {
   if (!fs.existsSync(task.path)) fail(`task ${task.name} has no worktree`);
   if (!ctx.cfg.check.length) fail("no hooks.check registered");
+  const caughtUp = catchUpBase(ctx, task);
   const dir = taskDir(ctx, task.name);
   const log = path.join(dir, "check.log");
   fs.writeFileSync(log, `check ${new Date().toISOString()}\n`);
@@ -676,10 +679,11 @@ function cmdCheck(ctx, task) {
   fs.writeFileSync(path.join(dir, "receipt.json"), JSON.stringify(receipt, null, 2) + "\n");
   const review = path.join(dir, "review.md");
   const prior = parseReview(review);
-  if (!fs.existsSync(review) || prior.tree !== receipt.tree) fs.writeFileSync(review, reviewTemplate(receipt));
+  if (!fs.existsSync(review) || prior.tree !== receipt.tree || prior.base !== receipt.base) fs.writeFileSync(review, reviewTemplate(receipt));
   task.state = receipt.passed ? "checked" : "check-failed";
   writeTask(ctx, task);
-  return { receipt, log, review, note: receipt.changedByChecks ? "a check changed the tree; verification is void, re-run check" : undefined };
+  const notes = [caughtUp && `the branch holds ${task.base} @ ${caughtUp.slice(0, 7)}; the task's base moved there`, receipt.changedByChecks && "a check changed the tree; verification is void, re-run check"].filter(Boolean);
+  return { receipt, log, review, note: notes.join("; ") || undefined };
 }
 
 // The last receipt, when it passed and is bound to the current tree and base.
@@ -1088,10 +1092,24 @@ function baseState(ctx, task) {
   return { tip, moved, behind, conflicts: null };
 }
 
+// A branch that merged its base (or was rebased onto it) outside land holds a newer base than the task records:
+// record the newest base commit the branch holds, so the receipt, review.md and the reviewers' diff cover only the
+// task's own change. Moves the recorded base forward only; returns the new sha when it moved.
+function catchUpBase(ctx, task) {
+  if (!fs.existsSync(task.path)) return null;
+  const held = tryGit(task.path, "merge-base", "HEAD", task.base).out;
+  if (!held || held === task.baseSha || !tryGit(task.path, "merge-base", "--is-ancestor", task.baseSha, held).ok) return null;
+  task.baseSha = held;
+  writeTask(ctx, task);
+  return held;
+}
+
 function integrateBase(ctx, task) {
   fetchBase(ctx);
   const tip = git(ctx.root, "rev-parse", task.base);
-  if (tip === task.baseSha || tryGit(task.path, "merge-base", "--is-ancestor", tip, "HEAD").ok) return false;
+  if (tip === task.baseSha) return false;
+  // Merged by hand since the last check: record that base, and stop for check and review against it.
+  if (tryGit(task.path, "merge-base", "--is-ancestor", tip, "HEAD").ok) return catchUpBase(ctx, task) !== null;
   const how = ctx.cfg.integrate === "rebase" ? ["rebase", tip] : ["merge", "--no-edit", tip];
   const r = tryGit(task.path, ...how);
   if (!r.ok) fail(`integrating ${task.base} failed; resolve in ${task.path} and re-run: ${r.err || r.out}`);
