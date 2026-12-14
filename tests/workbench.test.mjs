@@ -1053,6 +1053,27 @@ test("a review result is reused for the same tree, base, plan and QA notes, and 
   await assert.rejects(async () => run(["review", "rv4"], dir), /run check/);
 });
 
+test("an edited prompt file reruns its reviewer on an unchanged tree; an unchanged one keeps the cached result", async () => {
+  const prompt = (dir) => path.join(dir, ".workbench", "prompts", "tech.md");
+  const withPrompt = (name) => ({ ...reviewer(name, pass), command: [...reviewer(name, pass).command, ".workbench/prompts/tech.md"] });
+  const dir = reviewRepo([withPrompt("tech"), reviewer("other", pass)]);
+  fs.mkdirSync(path.dirname(prompt(dir)), { recursive: true });
+  fs.writeFileSync(prompt(dir), "Review the change.\n");
+  const s = begin(dir, "rv-prompt");
+  fs.writeFileSync(path.join(s.task.path, "b.txt"), "b\n");
+  run(["check", "rv-prompt"], dir);
+  passReview(dir, "rv-prompt");
+  await run(["review", "rv-prompt"], dir);
+  const same = await run(["review", "rv-prompt"], dir);
+  assert.deepEqual(same.reviewers.map((x) => [x.name, x.cached]), [["tech", true], ["other", true]]);
+  fs.writeFileSync(prompt(dir), "Review the change. The checks already passed.\n");
+  assert.throws(() => run(["land", "rv-prompt", "--message", "feat: b"], dir), /tech's result is stale/);
+  const edited = await run(["review", "rv-prompt"], dir);
+  assert.deepEqual(edited.reviewers.map((x) => [x.name, x.cached]), [["tech", false], ["other", true]]);
+  assert.equal(runs(dir, "tech"), 2);
+  assert.equal(runs(dir, "other"), 1);
+});
+
 test("a reviewer whose inputs leave out qa keeps its result when only the QA notes change", async () => {
   const dir = reviewRepo([{ ...reviewer("blind", pass), inputs: ["plan"] }, reviewer("qa", pass)]);
   const s = begin(dir, "rv7");

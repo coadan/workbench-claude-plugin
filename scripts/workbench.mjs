@@ -745,11 +745,30 @@ const taskText = (ctx, task, file) => {
   return fs.existsSync(f) ? fs.readFileSync(f, "utf8") : "";
 };
 
-// What a reviewer's result depends on: the tree, the base, the reviewer itself and the task files it reads (its
-// inputs; plan.md and qa.md unless it names fewer).
+// The plugin's own reviewer runner, whose fixed instructions (the isolation, the checks, the answer contract) are
+// part of every prompt a reviewer that runs it from {plugin} sends.
+const RUNNER_FILES = ["scripts/review.mjs", "scripts/codex-review.mjs"].map((f) => path.join(PLUGIN_ROOT, f));
+
+// A hash of the reviewer's instructions: the content of every file its command names (a prompt, a wrapper script;
+// an absolute path, or one relative to the repository root), and the plugin's runner when the command runs from
+// {plugin}. An edited prompt reruns the reviewer on an unchanged tree.
+function instructionsHash(ctx, r) {
+  const files = r.command.map((a) => a.replaceAll("{plugin}", PLUGIN_ROOT)).map((a) => path.resolve(ctx.root, a));
+  if (r.command.some((a) => a.includes("{plugin}"))) files.push(...RUNNER_FILES);
+  const parts = [];
+  for (const f of new Set(files)) {
+    try {
+      if (fs.statSync(f).isFile()) parts.push([f, sha256(fs.readFileSync(f))]);
+    } catch {}
+  }
+  return sha256(JSON.stringify(parts));
+}
+
+// What a reviewer's result depends on: the tree, the base, the reviewer itself (its command and the instructions
+// that command reads) and the task files it reads (its inputs; plan.md and qa.md unless it names fewer).
 function reviewKey(ctx, task, r, tree) {
   const inputs = (r.inputs || DEFAULT_INPUTS).map((i) => [i, taskText(ctx, task, REVIEW_INPUTS[i])]);
-  return sha256(JSON.stringify([tree, task.baseSha, r.name, r.command, r.when || null, inputs]));
+  return sha256(JSON.stringify([tree, task.baseSha, r.name, r.command, r.when || null, inputs, instructionsHash(ctx, r)]));
 }
 
 const resultFile = (ctx, task, name) => path.join(taskDir(ctx, task.name), "reviews", `${name}.json`);

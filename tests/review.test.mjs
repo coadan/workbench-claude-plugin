@@ -34,6 +34,16 @@ test("by default Codex reviews at gpt-6.1-sol xhigh with the blind prompt and sc
   assert.match(r.stdout, /pass: 0 finding\(s\) via codex/);
 });
 
+test("the prompt says the registered checks passed and the reviewer never asks to run them", () => {
+  const s = setup(ok);
+  const codex = fakeCodex(s);
+  assert.equal(run(s).status, 0);
+  const input = codex.call().input;
+  assert.match(input, /registered checks .* passed on this tree and base before this\s+review started/s);
+  assert.match(input, /Never write a finding that asks to run, re-run or\s+record the checks/);
+  assert.match(input, /a command that fails or cannot start in your sandbox is not evidence/);
+});
+
 test("--model and --effort set the Codex reviewer's model and effort", () => {
   const s = setup(ok);
   const codex = fakeCodex(s);
