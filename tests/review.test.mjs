@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -162,16 +162,98 @@ test("--with previous gives a rerun its last round, the answers and the diff sin
 
   const prev = path.join(s.dir, "task", "previous.json");
   const finding = (id, title) => ({ id, severity: "blocking", escalate: false, title, detail: `${title} detail`, evidence: "a.txt:1" });
-  fs.writeFileSync(prev, JSON.stringify({ tree: s.env.WORKBENCH_BASE, verdict: "fail", summary: "two gaps", findings: [finding("F1", "Refuse an empty a.txt"), finding("F2", "Name the field")], answers: { "task/F2": { kind: "not-needed", text: "no field exists" } } }));
+  fs.writeFileSync(prev, JSON.stringify({ tree: s.env.WORKBENCH_BASE, base: s.env.WORKBENCH_BASE, verdict: "fail", summary: "two gaps", findings: [finding("F1", "Refuse an empty a.txt"), finding("F2", "Name the field")], answers: { "task/F2": { kind: "not-needed", text: "no field exists" } } }));
   s.env.WORKBENCH_PREVIOUS = prev;
   assert.equal(run(s, "--with", "acceptance,previous").status, 0);
   const input = codex.call().input;
   assert.match(input, /This is a follow-up round/);
   assert.match(input, /- F1 \(blocking\): Refuse an empty a\.txt\n  Refuse an empty a\.txt detail\n  Answer: \(none\)/);
   assert.match(input, /- F2 \(blocking\): Name the field\n  Name the field detail\n  Answer: not-needed: no field exists/);
-  assert.match(input, /Changes since that round[\s\S]*\+a changed[\s\S]*\+brand new/);
+  assert.match(input, /Changes since that round \(git diff [0-9a-f]{12} to the checked tree\):[\s\S]*\+a changed[\s\S]*\+brand new/);
 
   fs.writeFileSync(prev, JSON.stringify({ tree: "0123456789abcdef0123456789abcdef01234567", verdict: "pass", summary: "", findings: [] }));
   assert.equal(run(s, "--with", "previous").status, 0);
   assert.match(codex.call().input, /\(the earlier round had no findings\)[\s\S]*no longer in the repository: review the whole change at the usual bar/);
+});
+
+// A tree that is `parent` (a commit or tree) with `files` written over it, built in a scratch index.
+function treeWith(s, parent, files) {
+  const env = { ...process.env, GIT_INDEX_FILE: path.join(s.dir, "scratch-index") };
+  const g = (args, input) => execFileSync("git", args, { cwd: s.wt, env, input, encoding: "utf8" }).trim();
+  g(["read-tree", parent]);
+  for (const [file, text] of Object.entries(files)) g(["update-index", "--add", "--cacheinfo", `100644,${g(["hash-object", "-w", "--stdin"], text)},${file}`]);
+  return g(["write-tree"]);
+}
+const commitOf = (s, tree, parent) => execFileSync("git", ["commit-tree", tree, "-p", parent, "-m", "c"], { cwd: s.wt, encoding: "utf8" }).trim();
+
+test("--with previous after the base moved between rounds gives only the task's own edits since, even in a file both changed", () => {
+  const s = setup(ok);
+  const codex = fakeCodex(s);
+  const lines = (...l) => `${l.join("\n")}\n`;
+  // Round one: the task edits line 1 of shared.txt on base b0.
+  const b0 = commitOf(s, treeWith(s, s.env.WORKBENCH_BASE, { "shared.txt": lines(1, 2, 3, 4, 5, 6) }), s.env.WORKBENCH_BASE);
+  const round1 = treeWith(s, b0, { "shared.txt": lines("1 task", 2, 3, 4, 5, 6) });
+  // Main then edits line 6 and adds a file; the task merges it and edits line 3.
+  const b1 = commitOf(s, treeWith(s, b0, { "shared.txt": lines(1, 2, 3, 4, 5, "6 main"), "main.txt": "from main\n" }), b0);
+  const round2 = treeWith(s, b1, { "shared.txt": lines("1 task", 2, "3 later", 4, 5, "6 main") });
+  const prev = path.join(s.dir, "task", "previous.json");
+  fs.writeFileSync(prev, JSON.stringify({ tree: round1, base: b0, verdict: "pass", summary: "", findings: [] }));
+  Object.assign(s.env, { WORKBENCH_PREVIOUS: prev, WORKBENCH_BASE: b1, WORKBENCH_TREE: round2 });
+  fs.writeFileSync(s.env.WORKBENCH_CHANGED, "shared.txt\n");
+  assert.equal(run(s, "--with", "previous").status, 0);
+  const since = codex.call().input.split("Changes since that round").pop();
+  assert.match(since, /^ \(the base moved from [0-9a-f]{12} to [0-9a-f]{12} since then;[^\n]*only the task's own edits\):/);
+  assert.match(since, /^\+3 later$/m);
+  // Main's line may show as unchanged context, never as an edit.
+  assert.doesNotMatch(since, /^[+-]6 main$|from main|main\.txt/m);
+
+  // A task that only took in the base has no edits of its own since.
+  fs.writeFileSync(prev, JSON.stringify({ tree: round1, base: b0, verdict: "pass", summary: "", findings: [] }));
+  s.env.WORKBENCH_TREE = treeWith(s, b1, { "shared.txt": lines("1 task", 2, 3, 4, 5, "6 main") });
+  assert.equal(run(s, "--with", "previous").status, 0);
+  assert.match(codex.call().input, /only the task's own edits\):\n\n\(no change: the task only took in the base\)/);
+});
+
+test("--with previous keeps to the task's own files, deletions and unusual names included, when that round does not replay onto the moved base", () => {
+  const s = setup(ok);
+  const codex = fakeCodex(s);
+  const b0 = commitOf(s, treeWith(s, s.env.WORKBENCH_BASE, { "shared.txt": "one\n" }), s.env.WORKBENCH_BASE);
+  // Round one adds two files and edits shared.txt; main then edits the same line, so the replay conflicts.
+  const round1 = treeWith(s, b0, { "shared.txt": "task\n", "gone.txt": "flagged in round one\n", "café.txt": "v1\n", " lead.txt": "l1\n" });
+  const b1 = commitOf(s, treeWith(s, b0, { "shared.txt": "main\n", "main.txt": "from main\n" }), b0);
+  // Round two resolves the conflict, deletes gone.txt and edits café.txt.
+  const round2 = treeWith(s, b1, { "shared.txt": "task and main\n", "café.txt": "v2\n", " lead.txt": "l2\n" });
+  const prev = path.join(s.dir, "task", "previous.json");
+  fs.writeFileSync(prev, JSON.stringify({ tree: round1, base: b0, verdict: "pass", summary: "", findings: [] }));
+  Object.assign(s.env, { WORKBENCH_PREVIOUS: prev, WORKBENCH_BASE: b1, WORKBENCH_TREE: round2 });
+  assert.equal(run(s, "--with", "previous").status, 0);
+  const since = codex.call().input.split("Changes since that round").pop().split("</previous>")[0];
+  assert.match(since, /^, in the files the task changed only \(the base moved [^\n]*does not replay onto it cleanly\)\. Edits the base made to these files may show here/);
+  assert.match(since, /^\+task and main$/m);
+  assert.match(since, /^-flagged in round one$/m);
+  assert.match(since, /^-v1\n\+v2$/m);
+  assert.match(since, /^-l1\n\+l2$/m);
+  assert.doesNotMatch(since, /from main|main\.txt/);
+
+  // A base no longer in the repository: no replay and no file list, so the plain diff under a warning.
+  fs.writeFileSync(prev, JSON.stringify({ tree: round1, base: "0123456789abcdef0123456789abcdef01234567", verdict: "pass", summary: "", findings: [] }));
+  assert.equal(run(s, "--with", "previous").status, 0);
+  assert.match(codex.call().input, /could not be cut to the task's own edits, so it also holds what the base gained\. Those edits are not the task's own: never report on them/);
+});
+
+test("--with previous on a round that recorded no base gives the plain diff since that round's tree", () => {
+  const s = setup(ok);
+  const codex = fakeCodex(s);
+  const prev = path.join(s.dir, "task", "previous.json");
+  fs.writeFileSync(prev, JSON.stringify({ tree: s.env.WORKBENCH_BASE, verdict: "pass", summary: "", findings: [] }));
+  s.env.WORKBENCH_PREVIOUS = prev;
+  assert.equal(run(s, "--with", "previous").status, 0);
+  assert.match(codex.call().input, /Changes since that round \(git diff [0-9a-f]{12} to the checked tree\):[\s\S]*\+a changed[\s\S]*\+brand new/);
+});
+
+test("every reviewer is told that a problem wholly outside the change is never a finding", () => {
+  const s = setup(ok);
+  const codex = fakeCodex(s);
+  assert.equal(run(s).status, 0);
+  assert.match(codex.call().input, /## Scope\n\nReview this change: what it adds, edits or removes, and what that causes\.[\s\S]*wholly in lines the change does not\ntouch was there before it: it is never a finding[\s\S]*An acceptance item the change does not meet is always in scope/);
 });

@@ -922,7 +922,7 @@ async function cmdReview(ctx, task, flags) {
     const previousFile = path.join(rdir, `${r.name}.previous.json`);
     fs.rmSync(previousFile, { force: true });
     if (prior?.ok) {
-      fs.writeFileSync(previousFile, JSON.stringify({ tree: prior.tree, at: prior.at, verdict: prior.verdict, summary: prior.summary, findings: prior.findings, answers: prior.answers || {} }, null, 2) + "\n");
+      fs.writeFileSync(previousFile, JSON.stringify({ tree: prior.tree, ...(prior.base && { base: prior.base }), at: prior.at, verdict: prior.verdict, summary: prior.summary, findings: prior.findings, answers: prior.answers || {} }, null, 2) + "\n");
     }
     const env = {
       WORKBENCH_REVIEWER: r.name,
@@ -942,7 +942,7 @@ async function cmdReview(ctx, task, flags) {
     };
     const cmd = r.command.map((a) => a.replaceAll("{plugin}", PLUGIN_ROOT));
     const ran = await runReviewer(cmd, task.path, env, path.join(rdir, `${r.name}.log`));
-    let res = { key, name: r.name, tree, exit: ran.exit, ms: ran.ms, at: new Date().toISOString() };
+    let res = { key, name: r.name, tree, base: task.baseSha, exit: ran.exit, ms: ran.ms, at: new Date().toISOString() };
     let out = null;
     try {
       out = JSON.parse(fs.readFileSync(outFile, "utf8"));

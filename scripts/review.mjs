@@ -25,8 +25,9 @@
 //                receipt     the checks that ran and their results
 //                pr          pr.md, the pull request's title and description
 //                previous    this reviewer's last completed round on the task (its findings and the author's
-//                            answers) and the diff from that round's tree to this one, with the rules for a
-//                            follow-up round; nothing when this is the reviewer's first round
+//                            answers) and the task's own edits since that round (when the base moved between
+//                            rounds, that round's change replayed onto the current base first), with the rules
+//                            for a follow-up round; nothing when this is the reviewer's first round
 //              The author's review.md is never given, and the file tools stay inside the worktree.
 //   --max-diff a diff longer than this is cut, and the reviewer reads the files itself (default 300000)
 //   --add-dir  directories outside the worktree the reviewer may also read (a sibling repository's rules, say);
@@ -42,6 +43,7 @@
 
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { runCodex } from "./codex-review.mjs";
@@ -90,6 +92,13 @@ review started: Workbench runs no reviewer without that passing receipt. You run
 repository's tools may not start at all, so you cannot run them. Never write a finding that asks to run, re-run or
 record the checks; a command that fails or cannot start in your sandbox is not evidence about the change. A finding
 about what the checks cover (a missing test, a check that would not catch the defect) is still yours to make.
+
+## Scope
+
+Review this change: what it adds, edits or removes, and what that causes. Text or code elsewhere that the change
+makes wrong or stale is in scope, as the change's effect. A problem that lies wholly in lines the change does not
+touch was there before it: it is never a finding, whatever its weight. When one matters, name it in one clause of
+the summary. An acceptance item the change does not meet is always in scope, wherever the missing edit belongs.
 
 ## How to answer
 
@@ -167,14 +176,78 @@ function previousOf(flags) {
     lines.push(a ? `  Answer: ${a[1].kind}: ${a[1].text}` : "  Answer: (none)");
   }
   if (!(prev.findings || []).length) lines.push("", "(the earlier round had no findings)");
-  let since;
-  try {
-    since = prev.tree === env("WORKBENCH_TREE") ? "(no change to the tree; only the task's notes changed)" : diffOf(Number(flags["max-diff"] || 300000), prev.tree) || "(no change)";
-  } catch {
-    since = "(that round's tree is no longer in the repository: review the whole change at the usual bar)";
-  }
-  lines.push("", `Changes since that round (git diff ${String(prev.tree).slice(0, 12)} to the checked tree):`, "", since);
+  const { title, text } = sinceOf(prev, Number(flags["max-diff"] || 300000));
+  lines.push("", title, "", text);
   return lines.join("\n");
+}
+
+// The task's own edits since that round. A plain diff from that round's tree would also carry everything the base
+// gained when the task branch merged it (or was rebased onto it) between rounds, and a reviewer told to review the
+// changes since in full then reviews the base's commits as if the task wrote them. So when the base moved, that
+// round's change is replayed onto the current base (git merge-tree with that round's base as the merge base) and the
+// diff starts there. When that conflicts, the diff keeps to the files the task changed in either round; when even
+// that fails, it is the plain diff under a warning. A round that recorded no base (written before rounds recorded
+// one) gets the plain diff, as it always did.
+function sinceOf(prev, max) {
+  const short = (sha) => String(sha).slice(0, 12);
+  const base = env("WORKBENCH_BASE");
+  const plain = { title: `Changes since that round (git diff ${short(prev.tree)} to the checked tree):`, from: prev.tree, none: "(no change)" };
+  if (prev.tree === env("WORKBENCH_TREE")) return { title: "Changes since that round:", text: "(no change to the tree; only the task's notes changed)" };
+  if (git(["cat-file", "-e", `${prev.tree}^{tree}`]) === null) {
+    return { title: "Changes since that round:", text: "(that round's tree is no longer in the repository: review the whole change at the usual bar)" };
+  }
+  let pick = plain;
+  if (prev.base && prev.base !== base) {
+    const replayed = git(["merge-tree", "--write-tree", "--no-messages", `--merge-base=${prev.base}`, prev.tree, base])?.split("\n")[0];
+    const kept = !replayed && ownFilesFrom(prev, base);
+    if (replayed) {
+      pick = { title: `Changes since that round (the base moved from ${short(prev.base)} to ${short(base)} since then; this diff starts from that round's change replayed onto the current base, so it holds only the task's own edits):`, from: replayed, none: "(no change: the task only took in the base)" };
+    } else if (kept) {
+      pick = { title: `Changes since that round, in the files the task changed only (the base moved from ${short(prev.base)} to ${short(base)} since then, and that round's change does not replay onto it cleanly). Edits the base made to these files may show here; they are not the task's own, so never report on them.`, from: kept, none: "(no change in the files the task changed)" };
+    } else {
+      pick = { ...plain, title: `Changes since that round (git diff ${short(prev.tree)} to the checked tree; the base moved from ${short(prev.base)} to ${short(base)} since then and this diff could not be cut to the task's own edits, so it also holds what the base gained. Those edits are not the task's own: never report on them, and judge the task by The change and the changed files.):` };
+    }
+  }
+  try {
+    return { title: pick.title, text: diffOf(max, pick.from) || pick.none };
+  } catch (e) {
+    return { title: "Changes since that round:", text: `(the diff since that round could not be made (${String(e.message).split("\n")[0]}): review the whole change at the usual bar)` };
+  }
+}
+
+// git in the worktree: its output (trimmed unless opts.raw, which a -z listing needs), or null when it fails.
+// opts.env adds variables, opts.input is its stdin.
+function git(args, opts = {}) {
+  const r = spawnSync("git", args, { cwd: env("WORKBENCH_WORKTREE"), encoding: "utf8", maxBuffer: 512 * 1024 * 1024, input: opts.input, env: { ...process.env, ...opts.env } });
+  return r.status !== 0 ? null : opts.raw ? r.stdout : r.stdout.trim();
+}
+
+// A tree to diff from that differs from the checked tree only in the files the task changed in either round (against
+// that round's base, or against the current one), where it holds that round's version: the diff from it is that
+// round-to-this one, cut to the task's own files, deletions included. Built in a scratch index from -z listings, so
+// no pathspec, quoting or argument limit is involved. Null when git cannot build it.
+function ownFilesFrom(prev, base) {
+  const listed = [git(["diff", "-z", "--name-only", "--no-renames", prev.base, prev.tree], { raw: true }), git(["diff", "-z", "--name-only", "--no-renames", base, env("WORKBENCH_TREE")], { raw: true })];
+  const tree = git(["ls-tree", "-r", "-z", "--full-tree", prev.tree], { raw: true });
+  if (listed.includes(null) || tree === null) return null; // a base no longer in the repository, say
+  const own = new Set(listed.flatMap((out) => out.split("\0").filter(Boolean)));
+  const entries = new Map();
+  for (const rec of tree.split("\0").filter(Boolean)) {
+    const tab = rec.indexOf("\t");
+    const [mode, , sha] = rec.slice(0, tab).split(" ");
+    entries.set(rec.slice(tab + 1), `${mode} ${sha}`);
+  }
+  const gone = `0 ${"0".repeat((git(["rev-parse", `${prev.tree}^{tree}`]) ?? "").length || 40)}`; // mode 0 drops the path
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "wb-since-"));
+  const scratch = { env: { GIT_INDEX_FILE: path.join(dir, "index") } };
+  try {
+    if (git(["read-tree", env("WORKBENCH_TREE")], scratch) === null) return null;
+    const info = [...own].map((p) => `${entries.get(p) || gone}\t${p}\0`).join("");
+    if (git(["update-index", "-z", "--index-info"], { ...scratch, input: info }) === null) return null;
+    return git(["write-tree"], scratch);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 }
 
 const SECTIONS = {

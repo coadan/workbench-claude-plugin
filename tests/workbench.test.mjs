@@ -1250,6 +1250,8 @@ test("a rerun gets the reviewer's last round and the answers to it; a first roun
   const seen = fs.readFileSync(path.join(dir, "seen.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(seen[0], null);
   assert.equal(seen[1].tree, first);
+  // The round's base goes with it, so the runner can tell a base that moved between rounds.
+  assert.equal(seen[1].base, readTask(dir, "rv7").baseSha);
   assert.equal(seen[1].verdict, "fail");
   assert.deepEqual(seen[1].findings.map((f) => f.title), ["Refuse an empty file"]);
   assert.deepEqual(seen[1].answers, { "tech/F1": { kind: "done", text: "refused now" } });
